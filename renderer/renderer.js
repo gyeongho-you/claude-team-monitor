@@ -3243,6 +3243,12 @@ function frameMain() {
     D.dirs.forEach(function (d) { if (d.err) listEl.appendChild(el('div', 'meta err', shortDir(d.dir) + ' — ' + d.err)); });
   }
 
+  // 목록에 나오는 순서 그대로 편 것(검색어·확장자 조건 반영, 접힌 폴더도 포함) — 이전/다음 파일 이동에 쓴다
+  function flatFiles() {
+    var q = S.q.trim().toLowerCase(); var out = [];
+    D.dirs.forEach(function (d) { d.files.forEach(function (f) { if ((!S.ext || extOf(f.p) === S.ext) && (!q || f.p.toLowerCase().indexOf(q) !== -1)) out.push({ dir: d.dir, p: f.p, s: f.s }); }); });
+    return out;
+  }
   // ---- 파일 보기 ----
   var cur = null; // 지금 보는 파일의 서버 응답
   function open(dir, p, st) { S.view = 'detail'; S.dir = dir; S.path = p; S.st = st; S.mode = /\.(md|markdown)$/i.test(p) ? 'md' : 'full'; save(); renderAll(); }
@@ -3262,6 +3268,16 @@ function frameMain() {
     renderTopTabs();
     var jump = el('button', 'ib', '다음 변경 ↓'); jump.title = '다음에 바뀐 곳으로 이동'; jump.onclick = nextChange; tabs.appendChild(jump);
     topEl.appendChild(tabs);
+    // 목록으로 돌아가지 않고 이전/다음 변경 파일로 바로 넘어간다(목록과 같은 순서·같은 검색/확장자 조건)
+    var fl = flatFiles(); var at = -1;
+    for (var fi = 0; fi < fl.length; fi++) { if (fl[fi].dir === S.dir && fl[fi].p === S.path) { at = fi; break; } }
+    if (fl.length > 1 && at !== -1) {
+      var nav = el('div', 'chips');
+      var pv = el('button', 'ib', '◀ 이전 파일'); pv.title = '목록의 앞 파일: ' + fl[(at - 1 + fl.length) % fl.length].p; pv.onclick = function () { var t = fl[(at - 1 + fl.length) % fl.length]; open(t.dir, t.p, t.s); };
+      var nx = el('button', 'ib', '다음 파일 ▶'); nx.title = '목록의 다음 파일: ' + fl[(at + 1) % fl.length].p; nx.onclick = function () { var t = fl[(at + 1) % fl.length]; open(t.dir, t.p, t.s); };
+      nav.appendChild(pv); nav.appendChild(nx); nav.appendChild(el('span', 'meta', (at + 1) + ' / ' + fl.length + ' 파일 (끝에서 누르면 처음으로)'));
+      topEl.appendChild(nav);
+    }
     topEl.appendChild(el('div', 'meta', shortDir(S.dir) + ' · ' + S.path));
   }
   function nextChange() {
