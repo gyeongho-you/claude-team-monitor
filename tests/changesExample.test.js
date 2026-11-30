@@ -330,3 +330,29 @@ test('팀장을 고르지 않으면 안내만 낸다', () => {
   assert.ok(r.stdout.includes('팀장을 선택'));
   fs.rmSync(ctx.base, { recursive: true, force: true });
 });
+
+test('팀장·서브에이전트가 대화 기록에서 Edit/Write 한 다른 저장소(워크트리)도 보여 준다(팀원을 쓰지 않아도)', () => {
+  const ctx = setup();
+  const other = path.join(ctx.base, '다른 작업 저장소'); mk(other); git(other, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(other, 'a.txt'), '처음\n'); git(other, 'add', '-A'); git(other, 'commit', '-q', '-m', '처음');
+  const wt2 = path.join(ctx.base, '다른 저장소의 워크트리');
+  git(other, 'worktree', 'add', '-q', '-b', 'feat-x', wt2);
+  fs.writeFileSync(path.join(wt2, 'b.txt'), '팀장이 직접 쓴 파일\n');
+  const sub = path.join(ctx.base, '서브가 고친 저장소'); mk(sub); git(sub, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(sub, 'c.txt'), '서브 파일\n'); git(sub, 'add', '-A'); git(sub, 'commit', '-q', '-m', '처음'); fs.writeFileSync(path.join(sub, 'c.txt'), '서브 수정\n');
+  const loose = path.join(ctx.base, '저장소 아님'); mk(loose); fs.writeFileSync(path.join(loose, 'n.txt'), 'git 아님');
+  const tu = (name, fp) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: { file_path: fp } }] } });
+  fs.appendFileSync(ctx.session, tu('Write', path.join(wt2, 'b.txt')) + '\n' + tu('Edit', path.join(loose, 'n.txt')) + '\n' + tu('Read', path.join(other, 'a.txt')) + '\n');
+  const subDir = ctx.session.replace(/\.jsonl$/, '') + path.sep + 'subagents'; mk(subDir);
+  fs.writeFileSync(path.join(subDir, 'agent-1.jsonl'), tu('Edit', path.join(sub, 'c.txt')) + '\n');
+  const { data } = page(ctx);
+  const has = d => data.dirs.find(x => norm(x.dir) === norm(d));
+  const w = has(wt2);
+  assert.ok(w, '팀장이 Write 한 워크트리가 목록에 있어야 한다');
+  assert.strictEqual(w.role, '팀장·서브에이전트가 고친 곳');
+  assert.ok(w.files.some(f => f.p === 'b.txt'));
+  assert.ok(has(sub), '서브에이전트가 Edit 한 저장소도 있어야 한다');
+  assert.ok(!has(loose), 'git 저장소가 아닌 곳은 건너뛴다');
+  assert.ok(!has(other), 'Read 만 한 저장소는 넣지 않는다');
+  fs.rmSync(ctx.base, { recursive: true, force: true });
+});

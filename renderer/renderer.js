@@ -2089,6 +2089,55 @@ try {
 const memberSet = new Set(members.map(norm));
 const candidates = members.map(m => ({ dir: m, role: '팀원' })).concat([{ dir: dir, role: '팀장' }]); // 화면이 요청할 수 있는 저장소는 이 목록뿐이다
 
+// 팀장·서브에이전트가 실제로 파일을 고친 곳: 팀장은 자기 작업 폴더가 아니라 다른 저장소의 워크트리에서 일하기도 한다(팀원을 쓰지 않아도). 대화 기록(팀장 + 서브에이전트)에서
+// Edit/Write 한 파일 경로를 모아 그 파일이 속한 git 저장소(워크트리) 폴더를 찾는다. 기록의 뒷부분만 읽고, git 저장소가 아니거나 앱 설정 폴더 안이면 건너뛴다. 읽기만 한다.
+function editedPaths() {
+  const sf = process.env.CTM_SESSION_FILE;
+  const counts = new Map();
+  if (!sf) return counts;
+  const files = [{ f: sf, tail: 16 * 1024 * 1024 }];
+  try { const sd = sf.replace(/\.jsonl$/i, '') + path.sep + 'subagents'; for (const f of fs.readdirSync(sd)) if (/\.jsonl$/i.test(f)) files.push({ f: path.join(sd, f), tail: 4 * 1024 * 1024 }); } catch { /* 서브에이전트 기록이 없으면 건너뜀 */ }
+  for (const it of files) {
+    let text = '';
+    try {
+      const fd = fs.openSync(it.f, 'r');
+      try { const size = fs.fstatSync(fd).size; const len = Math.min(size, it.tail); const buf = Buffer.alloc(len); fs.readSync(fd, buf, 0, len, size - len); text = buf.toString('utf8'); } finally { fs.closeSync(fd); }
+    } catch { continue; }
+    for (const l of text.split('\n')) {
+      if (l.indexOf('"tool_use"') === -1 || !/"name":"(Edit|Write|NotebookEdit)"/.test(l)) continue;
+      let r; try { r = JSON.parse(l); } catch { continue; }
+      const c = r && r.message && r.message.content;
+      if (!Array.isArray(c)) continue;
+      for (const b of c) {
+        if (!b || b.type !== 'tool_use' || !/^(Edit|Write|NotebookEdit)$/.test(b.name)) continue;
+        const fp = b.input && (b.input.file_path || b.input.notebook_path);
+        if (typeof fp !== 'string' || !path.isAbsolute(fp)) continue;
+        const d = path.dirname(fp);
+        counts.set(d, (counts.get(d) || 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+async function editedTops() {
+  const entries = Array.from(editedPaths().entries()).sort((a, b) => b[1] - a[1]).slice(0, 80);
+  const home = process.env.CTM_CLAUDE_HOME ? String(process.env.CTM_CLAUDE_HOME).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : null;
+  const tops = new Map();
+  await Promise.all(entries.map(async e => {
+    let cur = e[0];
+    if (home && cur.replace(/\\/g, '/').toLowerCase().indexOf(home + '/') === 0) return;
+    for (let i = 0; i < 8 && cur && !fs.existsSync(cur); i++) cur = path.dirname(cur);
+    if (!cur || !fs.existsSync(cur)) return;
+    const out = await new Promise(res => execFile('git', ['-C', cur, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', windowsHide: true, timeout: 15000 }, (err, o) => res(err ? null : o)));
+    const top = (out || '').trim();
+    if (!top) return;
+    const k = top.replace(/\\/g, '/').toLowerCase();
+    const prev = tops.get(k) || { dir: top, n: 0 };
+    prev.n += e[1]; tops.set(k, prev);
+  }));
+  return Array.from(tops.values()).sort((a, b) => b.n - a.n).slice(0, 6).map(t => t.dir);
+}
+
 // 저장소 확인: 폴더가 있는지, git 저장소인지, 같은 저장소(워크트리 포함)의 공통 키
 async function probe(d) {
   if (!fs.existsSync(d)) return { dir: d, err: '폴더가 없습니다' };
@@ -2742,13 +2791,14 @@ function frameMain() {
 
 // ---------------------------------------------------------------------------------------------------
 (async () => {
+  { const have = new Set(candidates.map(c => norm(c.dir))); for (const t of await editedTops()) { if (have.has(norm(t))) continue; have.add(norm(t)); candidates.push({ dir: t, role: '팀장이 고친 곳' }); } }
   if (REQ) { console.log(JSON.stringify(await answer(REQ))); return; }
   const probes = await Promise.all(candidates.map(c => probe(c.dir)));
   const groups = []; const byKey = new Map();
   probes.forEach((p, i) => {
     const role = candidates[i].role;
     if (p.err) { groups.push({ dir: p.dir, roles: [role], p }); return; }
-    if (byKey.has(p.key)) { const g = byKey.get(p.key); if (g.roles.indexOf(role) === -1) g.roles.push(role); return; }
+    if (byKey.has(p.key)) { const g = byKey.get(p.key); if (g.roles.indexOf(role) === -1 && !(role === '팀장이 고친 곳' && g.roles.length)) g.roles.push(role); return; }
     const g = { dir: p.dir, roles: [role], p }; byKey.set(p.key, g); groups.push(g);
   });
   const repos = await Promise.all(groups.map(g => collectRepo(g, g.p)));
@@ -2909,6 +2959,55 @@ async function liveMembers() {
   return res;
 }
 
+// 팀장·서브에이전트가 실제로 파일을 고친 곳: 팀장은 자기 작업 폴더가 아니라 다른 저장소의 워크트리에서 일하기도 한다(팀원을 쓰지 않아도). 대화 기록(팀장 + 서브에이전트)에서
+// Edit/Write 한 파일 경로를 모아 그 파일이 속한 git 저장소(워크트리) 폴더를 찾는다. 기록의 뒷부분만 읽고, git 저장소가 아니거나 앱 설정 폴더 안이면 건너뛴다. 읽기만 한다.
+function editedPaths() {
+  const sf = process.env.CTM_SESSION_FILE;
+  const counts = new Map();
+  if (!sf) return counts;
+  const files = [{ f: sf, tail: 16 * 1024 * 1024 }];
+  try { const sd = sf.replace(/\.jsonl$/i, '') + path.sep + 'subagents'; for (const f of fs.readdirSync(sd)) if (/\.jsonl$/i.test(f)) files.push({ f: path.join(sd, f), tail: 4 * 1024 * 1024 }); } catch { /* 서브에이전트 기록이 없으면 건너뜀 */ }
+  for (const it of files) {
+    let text = '';
+    try {
+      const fd = fs.openSync(it.f, 'r');
+      try { const size = fs.fstatSync(fd).size; const len = Math.min(size, it.tail); const buf = Buffer.alloc(len); fs.readSync(fd, buf, 0, len, size - len); text = buf.toString('utf8'); } finally { fs.closeSync(fd); }
+    } catch { continue; }
+    for (const l of text.split('\n')) {
+      if (l.indexOf('"tool_use"') === -1 || !/"name":"(Edit|Write|NotebookEdit)"/.test(l)) continue;
+      let r; try { r = JSON.parse(l); } catch { continue; }
+      const c = r && r.message && r.message.content;
+      if (!Array.isArray(c)) continue;
+      for (const b of c) {
+        if (!b || b.type !== 'tool_use' || !/^(Edit|Write|NotebookEdit)$/.test(b.name)) continue;
+        const fp = b.input && (b.input.file_path || b.input.notebook_path);
+        if (typeof fp !== 'string' || !path.isAbsolute(fp)) continue;
+        const d = path.dirname(fp);
+        counts.set(d, (counts.get(d) || 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+async function editedTops() {
+  const entries = Array.from(editedPaths().entries()).sort((a, b) => b[1] - a[1]).slice(0, 80);
+  const home = process.env.CTM_CLAUDE_HOME ? String(process.env.CTM_CLAUDE_HOME).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : null;
+  const tops = new Map();
+  await Promise.all(entries.map(async e => {
+    let cur = e[0];
+    if (home && cur.replace(/\\/g, '/').toLowerCase().indexOf(home + '/') === 0) return;
+    for (let i = 0; i < 8 && cur && !fs.existsSync(cur); i++) cur = path.dirname(cur);
+    if (!cur || !fs.existsSync(cur)) return;
+    const out = await new Promise(res => execFile('git', ['-C', cur, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', windowsHide: true, timeout: 15000 }, (err, o) => res(err ? null : o)));
+    const top = (out || '').trim();
+    if (!top) return;
+    const k = top.replace(/\\/g, '/').toLowerCase();
+    const prev = tops.get(k) || { dir: top, n: 0 };
+    prev.n += e[1]; tops.set(k, prev);
+  }));
+  return Array.from(tops.values()).sort((a, b) => b.n - a.n).slice(0, 6).map(t => t.dir);
+}
+
 // 이 팀장에 대해 볼 폴더 목록(화면이 요청할 수 있는 폴더는 이 목록뿐이다 — 요청은 믿을 수 없는 입력이므로 매번 다시 계산해 대조한다)
 async function sources() {
   const list = []; const seen = new Set();
@@ -2916,6 +3015,7 @@ async function sources() {
   add(currentCwd(), '팀장 작업 폴더');
   add(leadDir, '팀장 폴더');
   for (const w of await worktrees(leadDir)) add(w, '팀장 워크트리');
+  for (const t of await editedTops()) add(t, '팀장·서브에이전트가 고친 곳');
   for (const m of await liveMembers()) {
     // 팀원은 시작한 폴더(agents의 cwd)가 아니라 도중에 들어간 워크트리에서 일했을 수 있다 — 대화 기록의 마지막 cwd가 실제 작업 폴더다
     const cur = lastCwdOf(findSessionFile(m.sessionId));
