@@ -969,6 +969,9 @@ body.sp-vresizing iframe, body.sp-hresizing iframe { pointer-events: none; }
 .sp-tab.active { border-color: var(--accent-2); color: var(--accent-2); }
 .sp-icon { background: transparent; border: none; color: var(--text-soft); padding: 2px 6px; font-size: 14px; }
 .sp-icon:hover { color: var(--accent-2); background: transparent; }
+.sp-refresh.spinning { color: var(--accent-2); animation: ai-busy-spin 0.8s linear infinite; }
+.sp-refresh.done { color: var(--ok, #3fb950); }
+@media (prefers-reduced-motion: reduce) { .sp-refresh.spinning { animation-duration: 3s; } }
 /* 📌 고정핀: 고정 전에는 비스듬히 누운 회색 핀, 고정하면 똑바로 세워진 빨간 핀 */
 .sp-pin { display: inline-flex; align-items: center; color: var(--text-faint); }
 .sp-pin svg { display: block; transform: rotate(45deg); }

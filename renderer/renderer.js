@@ -911,7 +911,7 @@ function createPane(idx) {
   p.refreshBtn.addEventListener('click', async () => {
     const slot = paneSlot(p);
     if (!slot || p.busy) return;
-    if (slot.mode !== 'ai') { refreshPane(p, true, true); return; }
+    if (slot.mode !== 'ai') { await manualRefresh(p); return; }
     p.busy = true; p.refreshBtn.disabled = true; p.metaEl.textContent = 'AI가 정리하는 중입니다(최대 2분)...';
     try { await window.api.refreshPanelSlot(slot.id); resetPanelCache(); } catch (err) { p.metaEl.textContent = errMsg(err); }
     finally { p.busy = false; p.refreshBtn.disabled = false; await refreshPane(p, true, true); }
@@ -1074,6 +1074,24 @@ function renderPanelChrome() {
 }
 
 // force: 화면을 다시 그린다. runScript: (스크립트 슬롯에서) 스크립트도 다시 실행한다 — 새로고침 버튼·슬롯 저장처럼 사용자가 직접 시킨 경우만 true.
+// 새로고침 버튼을 눌렀을 때 눌렸다는 것과 결과를 보여 준다: 도는 동안 버튼이 돌고(최소 0.6초), 끝나면 버튼이 ✓로 바뀌고 메타 줄에 "새로고침 완료 — 내용이 바뀌었습니다/바뀐 내용 없음 · 시각"을 5초간 띄운다. 실패하면 그 오류를 그대로 둔다.
+async function manualRefresh(p) {
+  p.busy = true; p.refreshBtn.disabled = true; p.refreshBtn.classList.add('spinning');
+  const before = p.lastKey; const t0 = Date.now();
+  let ok;
+  try { ok = await refreshPane(p, true, true); } catch (err) { ok = false; }
+  const wait = 600 - (Date.now() - t0);
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  p.busy = false; p.refreshBtn.disabled = false; p.refreshBtn.classList.remove('spinning');
+  if (ok !== true) return; // 실패했거나(오류 문구가 이미 떠 있다) 칸이 바뀌어 건너뜀
+  const hhmmss = new Date().toLocaleTimeString('ko-KR', { hour12: false });
+  p.metaEl.textContent = (p.lastKey !== before ? '✓ 새로고침 완료 — 내용이 바뀌었습니다 · ' : '✓ 새로고침 완료 — 바뀐 내용 없음 · ') + hhmmss;
+  clearTimeout(p.toastTimer);
+  p.toastTimer = setTimeout(() => { p.metaEl.textContent = p.metaText; }, 5000);
+  p.refreshBtn.textContent = '✓'; p.refreshBtn.classList.add('done');
+  clearTimeout(p.refreshDoneTimer);
+  p.refreshDoneTimer = setTimeout(() => { p.refreshBtn.textContent = '⟳'; p.refreshBtn.classList.remove('done'); }, 1500);
+}
 async function refreshPane(p, force, runScript) {
   const slot = paneSlot(p);
   if (!slot || spEl.hidden || p.editing) return;
@@ -1082,7 +1100,7 @@ async function refreshPane(p, force, runScript) {
   const leadId = (slot.mode === 'auto' && slot.scope === 'selected') || slot.mode === 'script' ? paneLead : null;
   let c;
   const mySeq = ++p.fetchSeq;
-  try { c = await window.api.getPanelContent(slot.id, leadId, runScript === true && slot.mode === 'script'); } catch (err) { if (mySeq === p.fetchSeq) p.metaEl.textContent = `불러오지 못했습니다: ${errMsg(err)}`; return; }
+  try { c = await window.api.getPanelContent(slot.id, leadId, runScript === true && slot.mode === 'script'); } catch (err) { if (mySeq === p.fetchSeq) p.metaEl.textContent = `불러오지 못했습니다: ${errMsg(err)}`; return false; }
   if (mySeq !== p.fetchSeq) return; // 그 사이에 더 새로 요청한 조회(탭·팀장 전환)가 있다 — 늦게 온 옛 결과로 화면을 덮지 않는다
   const now = paneSlot(p);
   if (!now || now.id !== slot.id) return; // 그 사이 이 칸의 슬롯이 바뀌었다
@@ -1092,6 +1110,7 @@ async function refreshPane(p, force, runScript) {
   if (!force && key === p.lastKey) return;
   p.lastKey = key;
   renderPaneBody(p, slot, c);
+  return true;
 }
 // 보이는 모든 칸을 새로 고친다(기존 호출부 — 슬롯 저장·탭 전환·접기 해제 등 — 가 그대로 쓴다)
 function refreshPanelContent(force, runScript) { return Promise.all(visiblePanes().map(p => refreshPane(p, force, runScript))); }

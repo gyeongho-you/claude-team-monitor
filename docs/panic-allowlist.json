@@ -68,6 +68,11 @@
     },
     {
       "file": "side_panel.rs",
+      "code": "RE.get_or_init(|| Regex::new(r\"^https://claude\\.ai/(?:code/)?artifact/[A-Za-z0-9_-]+$\").unwrap())",
+      "why": "고정 정규식 — 소스에 박힌 값이라 컴파일 타임에 정해지고, 이 정규식을 쓰는 시험(new_artifact_tool_json_results_…)이 실제로 매칭해 유효성을 확인한다"
+    },
+    {
+      "file": "side_panel.rs",
       "code": "RE.get_or_init(|| Regex::new(r\"https://github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\\d+)\").unwrap())",
       "why": "고정 정규식 — 소스에 박힌 값이라 컴파일 타임에 정해지고, 이 정규식을 쓰는 시험들이 실제로 매칭해 유효성을 확인한다"
     },

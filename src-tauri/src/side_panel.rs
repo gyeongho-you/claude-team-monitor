@@ -399,6 +399,32 @@ fn published_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^Published (.+?) at (https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9_-]+)(?: \(Version (\d+))?").unwrap())
 }
 
+fn artifact_url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9_-]+$").unwrap())
+}
+
+/// 새 artifact 도구(mcp__claude-artifacts__publish_files / publish_version / edit_version)의 결과는 "Published …" 문장이 아니라 JSON이다:
+/// {"title":"…","url":"https://claude.ai/artifact/…","seq":2,"updated_at":"…",…} → (제목, 주소, 버전=seq). 게시·수정 결과만 받는다 — 읽기 결과(get_artifact 등)에는
+/// seq·updated_at이 없어, 보기만 한 남의 artifact는 보고서로 모으지 않는다.
+pub(crate) fn parse_artifact_json_result(text: &str) -> Option<(String, String, u32)> {
+    let t = text.trim_start();
+    if !t.starts_with('{') {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::Deserializer::from_str(t).into_iter::<serde_json::Value>().next()?.ok()?;
+    let url = v.get("url")?.as_str()?;
+    if !artifact_url_re().is_match(url) || (v.get("seq").is_none() && v.get("updated_at").is_none()) {
+        return None;
+    }
+    let title = v.get("title")?.as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let version = v.get("seq").and_then(|n| n.as_u64()).map(|n| n.min(u32::MAX as u64) as u32).unwrap_or(1);
+    Some((title.to_string(), url.to_string(), version))
+}
+
 fn pr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)").unwrap())
@@ -512,7 +538,7 @@ pub(crate) fn process_line(preset: &str, line: &str, items: &mut HashMap<String,
     let ts = rec.get("timestamp").and_then(|t| t.as_str()).unwrap_or("").to_string();
     for (kind, text) in block_texts(&rec) {
         let found: Vec<(String, String, u32)> = if kind == "tool" {
-            parse_published_result(&text).into_iter().collect()
+            parse_published_result(&text).or_else(|| parse_artifact_json_result(&text)).into_iter().collect()
         } else {
             Vec::new()
         };
@@ -1430,6 +1456,29 @@ mod tests {
         let (t2, _, v2) = parse_published_result("Published /tmp/a/b.report.v2.html at https://claude.ai/code/artifact/abc_DEF-1").unwrap();
         assert_eq!((t2.as_str(), v2), ("b.report.v2", 1));
         assert!(parse_published_result("Quickstart. This one result stands in ... \"https://claude.ai/artifact/GZLZthZ2sQjn7T16skfdeF\"").is_none());
+    }
+
+    #[test]
+    fn new_artifact_tool_json_results_are_collected_but_read_only_results_are_not() {
+        let publish = r#"{"contract":"0.0.0","icon":"Clipboard","seq":1,"slug":"845145c5-60a9-4422-87f4-e5812a29d878","title":"시뮬레이터 설계 점검 보고","updated_at":"2026-12-03T01:11:13Z","url":"https://claude.ai/artifact/HLfpSGLioLv77zsVNQXCHD","version":"1796260273-91d3","wake":{"reason":"no_address","state":"not_armed"}}"#;
+        let (t, u, v) = parse_artifact_json_result(publish).unwrap();
+        assert_eq!((t.as_str(), u.as_str(), v), ("시뮬레이터 설계 점검 보고", "https://claude.ai/artifact/HLfpSGLioLv77zsVNQXCHD", 1));
+        let edit = publish.replace("\"seq\":1", "\"seq\":2");
+        assert_eq!(parse_artifact_json_result(&edit).unwrap().2, 2);
+        // 읽기 결과(get_artifact): seq·updated_at 없음 → 모으지 않는다
+        assert!(parse_artifact_json_result(r#"{"slug":"x","title":"남의 보고","url":"https://claude.ai/artifact/AbC","version":"1-a"}"#).is_none());
+        // 주소가 artifact 주소가 아니거나 제목이 없으면 거른다
+        assert!(parse_artifact_json_result(r#"{"seq":1,"title":"t","url":"https://example.com/artifact/AbC"}"#).is_none());
+        assert!(parse_artifact_json_result(r#"{"seq":1,"title":" ","url":"https://claude.ai/artifact/AbC"}"#).is_none());
+        assert!(parse_artifact_json_result("Published a at https://claude.ai/artifact/AbC").is_none());
+        // 줄 단위로 흘려 보내도 모인다(같은 주소의 수정은 최신 버전으로 갱신)
+        let mut items = HashMap::new();
+        let mut ids = HashSet::new();
+        process_line("artifact-reports", &tool_result_line("2026-12-03T01:11:13Z", publish), &mut items, &mut ids);
+        process_line("artifact-reports", &tool_result_line("2026-12-03T01:56:49Z", &edit), &mut items, &mut ids);
+        assert_eq!(items.len(), 1);
+        let it = items.values().next().unwrap();
+        assert_eq!((it.title.as_str(), it.version, it.ts.as_str()), ("시뮬레이터 설계 점검 보고", 2, "2026-12-03T01:56:49Z"));
     }
 
     #[test]
