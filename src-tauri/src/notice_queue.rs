@@ -746,6 +746,9 @@ pub fn get_pending_notice_ids_command(lead_id: String) -> Vec<PendingNoticeIdInf
 pub struct RequestDecisionOutcome {
     pub decided: bool,
     pub delivered: bool,
+    /// 승인한 폴더가 Claude 작업폴더 신뢰 확인(최초 1회)을 아직 못 거쳤다 — 앱 승인과는 별개라, 이 상태로는 팀원 시작이 실패한다.
+    #[serde(rename = "needsTrust")]
+    pub needs_trust: bool,
 }
 
 /// findLeadByShortIdWithReconcile(main.ts:2571-2580)의 축소판 — reconcile 폴백(B-3,
@@ -757,16 +760,28 @@ async fn find_lead_by_short_id(short_id: &str) -> Option<LeadRecord> {
     load_leads().into_iter().find(|l| l.id == short_id)
 }
 
+/// 팀장에게 보내는 승인 안내 문구. 폴더가 Claude 신뢰 확인 전이면 그 사실과 "기다리라"는 지시를 덧붙인다.
+pub(crate) fn approval_message(dir: &str, needs_trust: bool) -> String {
+    let base = format!("팀원 요청이 승인됐습니다 — \"{dir}\"에 팀원을 띄워도 됩니다. 이어서 진행하세요.");
+    if needs_trust {
+        format!(
+            "{base} 단, 이 폴더는 Claude의 작업폴더 신뢰 확인(최초 1회)이 아직 안 돼 있어 지금 팀원을 띄우면 실패할 수 있습니다. 사용자가 앱의 '터미널에서 승인하기'로 확인을 마치면 앱이 알려 주니, 그때까지 다른 작업을 하거나 기다리고 같은 요청을 다시 올리지 마세요."
+        )
+    } else {
+        base
+    }
+}
+
 #[tauri::command]
 pub async fn approve_request_command(request_id: String) -> RequestDecisionOutcome {
     let Some(req) = write_request_decision(&request_id, "approved") else {
-        return RequestDecisionOutcome { decided: false, delivered: false };
+        return RequestDecisionOutcome { decided: false, delivered: false, needs_trust: false };
     };
     let Some(lead) = find_lead_by_short_id(&req.team_lead_id).await else {
-        return RequestDecisionOutcome { decided: true, delivered: false };
+        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
     };
     let Some(internal_id) = lead.internal_id.clone() else {
-        return RequestDecisionOutcome { decided: true, delivered: false };
+        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
     };
 
     if req.is_stop_member() {
@@ -778,7 +793,7 @@ pub async fn approve_request_command(request_id: String) -> RequestDecisionOutco
             req.member_id.clone().unwrap_or_default()
         );
         let delivered = resume_via_queue(internal_id, message).await.is_some();
-        return RequestDecisionOutcome { decided: true, delivered };
+        return RequestDecisionOutcome { decided: true, delivered, needs_trust: false };
     }
 
     // E-1 패턴 — approvedMembers를 추가하는 leads.json 쓰기는 "쓰기 직전 재조회"를 보장하는
@@ -797,24 +812,24 @@ pub async fn approve_request_command(request_id: String) -> RequestDecisionOutco
         })
         .await;
     }
-    let message = format!(
-        "팀원 요청이 승인됐습니다 — \"{}\"에 팀원을 띄워도 됩니다. 이어서 진행하세요.",
-        req.requested_dir.clone().unwrap_or_default()
-    );
+    let dir_text = req.requested_dir.clone().unwrap_or_default();
+    // 앱 승인과 Claude의 작업폴더 신뢰 확인은 별개 — 신뢰가 안 된 폴더면 팀장에게 미리 알려 같은 요청을 되풀이하지 않게 한다.
+    let needs_trust = !dir_text.is_empty() && !crate::claude_readiness::check_directory_claude_ready(&dir_text).ready;
+    let message = approval_message(&dir_text, needs_trust);
     let delivered = resume_via_queue(internal_id, message).await.is_some();
-    RequestDecisionOutcome { decided: true, delivered }
+    RequestDecisionOutcome { decided: true, delivered, needs_trust }
 }
 
 #[tauri::command]
 pub async fn deny_request_command(request_id: String) -> RequestDecisionOutcome {
     let Some(req) = write_request_decision(&request_id, "denied") else {
-        return RequestDecisionOutcome { decided: false, delivered: false };
+        return RequestDecisionOutcome { decided: false, delivered: false, needs_trust: false };
     };
     let Some(lead) = find_lead_by_short_id(&req.team_lead_id).await else {
-        return RequestDecisionOutcome { decided: true, delivered: false };
+        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
     };
     let Some(internal_id) = lead.internal_id.clone() else {
-        return RequestDecisionOutcome { decided: true, delivered: false };
+        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
     };
     let message = if req.is_stop_member() {
         format!(
@@ -828,11 +843,22 @@ pub async fn deny_request_command(request_id: String) -> RequestDecisionOutcome 
         )
     };
     let delivered = resume_via_queue(internal_id, message).await.is_some();
-    RequestDecisionOutcome { decided: true, delivered }
+    RequestDecisionOutcome { decided: true, delivered, needs_trust: false }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn approval_message_warns_about_untrusted_dir_only_when_needed() {
+        let plain = approval_message("C:/x", false);
+        assert!(plain.contains("팀원을 띄워도 됩니다"));
+        assert!(!plain.contains("신뢰 확인"));
+        let warned = approval_message("C:/x", true);
+        assert!(warned.contains("신뢰 확인"));
+        assert!(warned.contains("터미널에서 승인하기"));
+        assert!(warned.starts_with(&plain));
+    }
+
     use super::*;
     use std::time::Duration;
 

@@ -5959,6 +5959,9 @@ function renderRequests(allRequests) {
         card.insertAdjacentHTML('beforeend', '<div style="color:#f14c4c">결정은 기록됐지만 팀장에게 전달하지 못했습니다(세션 정지 실패 등) — 팀장이 이 결정을 모르고 있을 수 있습니다.</div>');
       } else if (result && !result.decided) {
         card.insertAdjacentHTML('beforeend', '<div style="color:#f14c4c">요청을 찾지 못해 처리하지 못했습니다.</div>');
+      } else if (result && result.needsTrust) {
+        // 앱 승인과 Claude 작업폴더 신뢰 확인은 별개다 — 아래 경고 배너의 "터미널에서 승인하기"로 한 번 열어 확인해야 팀원이 뜬다.
+        alert('승인했습니다. 다만 이 폴더는 Claude 신뢰 확인(최초 1회)이 필요합니다 — 화면의 "최초 실행 승인이 안 된 디렉토리"에서 "터미널에서 승인하기"를 눌러 주세요. 팀장에게도 이 사실을 알렸습니다.');
       }
     } catch (err) {
       card.insertAdjacentHTML('beforeend', `<div style="color:#f14c4c">처리 중 오류가 발생했습니다: ${escapeHtml(errMsg(err))}</div>`);
