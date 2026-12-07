@@ -4270,6 +4270,44 @@ function renderQueuedTurnsHtml(leadId) {
 // 뒤바뀔 수 있었다 — 시작할 때 leadId로 한 번만 캡처해서 끝까지 그 값만 쓴다.
 let renderChatSeq = 0;
 
+// 채팅 답변 글: 평소처럼 글자 그대로(줄바꿈 유지) 보여 주되, 마크다운 표(| 로 나눈 줄 + 구분줄)는 터미널처럼 실제 표로 그린다.
+// 표가 아닌 부분은 escapeHtml만 거치고, 표는 앱의 마크다운 변환기(renderMarkdown — 칸 글자를 이스케이프한다)로 만든다. 표가 없으면 이전과 똑같은 결과다.
+const CHAT_TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+function chatAnswerHtml(text) {
+  const src = String(text == null ? '' : text);
+  if (src.indexOf('|') === -1 || typeof renderMarkdown !== 'function') return escapeHtml(src);
+  const lines = src.split('\n');
+  const parts = []; // 글자 덩어리와 표 덩어리를 차례로 담는다
+  let buf = [];
+  const flush = () => { if (buf.length) { parts.push({ t: 'text', v: buf.join('\n') }); buf = []; } };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.indexOf('|') !== -1 && i + 1 < lines.length && lines[i + 1].indexOf('-') !== -1 && CHAT_TABLE_SEP_RE.test(lines[i + 1])) {
+      const block = [line, lines[i + 1]];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].indexOf('|') !== -1) block.push(lines[j++]);
+      flush();
+      parts.push({ t: 'table', v: block.join('\n') });
+      i = j - 1;
+    } else {
+      buf.push(line);
+    }
+  }
+  flush();
+  let html = '';
+  parts.forEach((part, k) => {
+    if (part.t === 'table') {
+      html += '<div class="chat-table-wrap">' + renderMarkdown(part.v) + '</div>';
+    } else {
+      // 표 바로 앞뒤의 줄바꿈은 표 자체가 줄을 바꾸므로 한 번씩 덜어 낸다(빈 줄이 하나 더 생기지 않게)
+      let v = part.v;
+      if (k > 0) v = v.replace(/^\n/, '');
+      if (k < parts.length - 1) v = v.replace(/\n$/, '');
+      html += escapeHtml(v);
+    }
+  });
+  return html;
+}
 async function renderChat() {
   syncChatDraft();
   updateChatTarget();
@@ -4375,7 +4413,7 @@ async function renderChat() {
       <div class="chat-turn">
         <div class="chat-time">${escapeHtml(t.time)}</div>
         ${renderPromptLineHtml(t.prompt)}
-        <div class="chat-answer">${escapeHtml(t.answer)}</div>
+        <div class="chat-answer">${chatAnswerHtml(t.answer)}</div>
       </div>
     `).join('') + queuedTurnHtml + busyBanner + pendingChoiceHtml;
   }

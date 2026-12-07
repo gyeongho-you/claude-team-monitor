@@ -264,6 +264,10 @@
     {
       "expr": "when",
       "basis": "이스케이프를 마친 조각이거나 고정 문구(만드는 곳에서 이스케이프 확인)"
+    },
+    {
+      "expr": "chatAnswerHtml(t.answer)",
+      "basis": "표가 아닌 부분은 전부 escapeHtml을 거치고, 표 덩어리는 앱의 마크다운 변환기(renderMarkdown)가 칸 글자를 이스케이프해 만든다 — 날것 그대로 끼워 넣는 글자가 없다. 표가 없으면 escapeHtml(t.answer)와 똑같다."
     }
   ]
 }

@@ -463,6 +463,11 @@ mark.find-match-current { background: var(--accent-2); color: #fff; }
 .chat-turn .chat-answer { color: var(--text); white-space: pre-wrap; margin-left: 8px; border-left: 2px solid var(--border-2); padding-left: 8px; }
 /* sendChatMessage가 응답이 오기 전까지 낙관적으로 얹어두는 말풍선 — 아직 확정된 내용이 아님을
    흐릿하게/기울임으로 표시해서 실제 답변과 구분되게 한다. */
+/* 답변 안의 마크다운 표: 글자 줄바꿈(pre-wrap)은 표 안에서 끄고, 넓은 표는 가로 스크롤 */
+.chat-turn .chat-answer .chat-table-wrap { white-space: normal; overflow-x: auto; margin: 6px 0; }
+.chat-turn .chat-answer table { border-collapse: collapse; font-size: 12px; line-height: 1.5; }
+.chat-turn .chat-answer th, .chat-turn .chat-answer td { border: 1px solid var(--border-2); padding: 3px 8px; text-align: left; vertical-align: top; }
+.chat-turn .chat-answer th { background: var(--surface-2); font-weight: 600; }
 .chat-turn .chat-answer.chat-pending { color: var(--text-dim); font-style: italic; }
 /* 큐 자동 재시도를 다 쓰고 포기한 항목 — 흐릿한 chat-pending과 달리 눈에 띄게 경고색으로 구분해서
    "아직 대기 중"이 아니라 "수동 개입이 필요함"임을 알린다. */
