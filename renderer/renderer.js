@@ -6089,6 +6089,10 @@ function renderUnapprovedDirs(items) {
         await window.api.openTerminalForApproval(btn.dataset.approveDir);
       } catch (err) {
         console.error('승인용 터미널 열기 실패:', err);
+        alert('터미널을 열지 못했습니다.
+' + (err && err.message ? err.message : String(err)) + '
+
+직접 터미널에서 그 폴더로 이동해 claude를 한 번 실행해 주세요.');
       } finally {
         // 승인 여부는 다음 폴링이 자동으로 다시 확인해서 목록에서 빼주므로, 여기서 직접 지우지
         // 않는다 — 사용자가 터미널에서 실제로 승인을 눌러야만 없어져야 한다.

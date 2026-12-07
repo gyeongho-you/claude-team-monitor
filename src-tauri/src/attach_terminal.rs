@@ -36,20 +36,24 @@ use wait_timeout::ChildExt;
 /// openTerminalRunning(main.ts)과 동일. cwd/win_env는 open-terminal-for-approval(Windows 전용
 /// 의미)에서만 쓰인다.
 pub fn open_terminal_running(command: &str, cwd: Option<&str>, win_env: Option<Vec<(String, String)>>) {
+    if let Err(e) = open_terminal_running_checked(command, cwd, win_env) {
+        eprintln!("[open_terminal_running] {e}");
+    }
+}
+
+/// open_terminal_running과 같되 실패 이유를 돌려준다(화면에 보여 주려는 호출자용).
+pub fn open_terminal_running_checked(command: &str, cwd: Option<&str>, win_env: Option<Vec<(String, String)>>) -> Result<(), String> {
     if cfg!(target_os = "windows") {
-        open_terminal_running_windows(command, cwd, win_env);
+        open_terminal_running_windows(command, cwd, win_env)
     } else if cfg!(target_os = "macos") {
-        open_terminal_running_macos(command, cwd);
+        open_terminal_running_macos(command, cwd)
     } else {
-        eprintln!(
-            "[open_terminal_running] 이 OS({})에서는 터미널 자동 열기를 지원하지 않습니다.",
-            std::env::consts::OS
-        );
+        Err(format!("이 OS({})에서는 터미널 자동 열기를 지원하지 않습니다.", std::env::consts::OS))
     }
 }
 
 #[cfg(windows)]
-fn open_terminal_running_windows(command: &str, cwd: Option<&str>, win_env: Option<Vec<(String, String)>>) {
+fn open_terminal_running_windows(command: &str, cwd: Option<&str>, win_env: Option<Vec<(String, String)>>) -> Result<(), String> {
     // I-1/I-2 정신 그대로 — 명령을 문자열로 join하지 않고 배열의 각 원소로 넘긴다. `start`의 다음
     // 인자가 인용부호 없는 `cmd.exe`라 창 제목으로 오인될 위험이 없다(main.ts와 동일한 인자 순서).
     let mut cmd = Command::new("cmd.exe");
@@ -70,26 +74,28 @@ fn open_terminal_running_windows(command: &str, cwd: Option<&str>, win_env: Opti
     // detached:true + child.unref()(main.ts)와 동일한 효과 — spawn만 하고 Child를 기다리지 않고
     // 버린다. std::process::Child는 Drop에서 자식을 죽이지 않으므로 그대로 살아남는다.
     match cmd.spawn() {
-        Ok(_child) => {}
-        Err(e) => eprintln!("[open_terminal_running] 터미널을 여는 데 실패했습니다: {e}"),
+        Ok(_child) => Ok(()),
+        Err(e) => Err(format!("터미널을 여는 데 실패했습니다: {e}")),
     }
 }
 #[cfg(not(windows))]
-fn open_terminal_running_windows(_command: &str, _cwd: Option<&str>, _win_env: Option<Vec<(String, String)>>) {}
+fn open_terminal_running_windows(_command: &str, _cwd: Option<&str>, _win_env: Option<Vec<(String, String)>>) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(target_os = "macos")]
-fn open_terminal_running_macos(command: &str, cwd: Option<&str>) {
+fn open_terminal_running_macos(command: &str, cwd: Option<&str>) -> Result<(), String> {
     let shell_command = match cwd {
         Some(dir) => format!("cd {} && {command}", shell_single_quote(dir)),
         None => command.to_string(),
     };
     let script = format!("tell application \"Terminal\" to do script \"{}\"", escape_apple_script_string(&shell_command));
-    if let Err(e) = Command::new("osascript").args(["-e", &script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        eprintln!("[open_terminal_running] 터미널을 여는 데 실패했습니다: {e}");
-    }
+    Command::new("osascript").args(["-e", &script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ()).map_err(|e| format!("터미널을 여는 데 실패했습니다: {e}"))
 }
 #[cfg(not(target_os = "macos"))]
-fn open_terminal_running_macos(_command: &str, _cwd: Option<&str>) {}
+fn open_terminal_running_macos(_command: &str, _cwd: Option<&str>) -> Result<(), String> {
+    Ok(())
+}
 
 /// src/lib/terminalCommand.js의 shellSingleQuote와 동일 — macOS 셸 명령 안에 경로를 안전하게 넣는다.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -257,13 +263,16 @@ pub async fn open_in_terminal_command(session_short_id: String) {
 /// open-terminal-for-approval(main.ts)과 동일 — 렌더러가 임의의 경로를 넘겨서 아무 데서나 터미널을
 /// 열게 하면 안 되므로, 지금 이 앱이 실제로 알고 있고 아직 승인이 안 된 디렉토리인지 재확인한다.
 #[tauri::command]
-pub async fn open_terminal_for_approval_command(target_dir: String) {
+pub async fn open_terminal_for_approval_command(target_dir: String) -> Result<(), String> {
+    // 예전엔 거부·실패가 전부 eprintln뿐이라 버튼을 눌러도 아무 반응이 없었다 — 이유를 화면에 보여 줄 수 있게 Err로 돌려준다.
+    if !std::path::Path::new(&target_dir).is_dir() {
+        return Err(format!("폴더가 이 PC에 없습니다: {target_dir}"));
+    }
     let is_known_unapproved = crate::live_rows::compute_unapproved_dirs(&load_leads()).into_iter().any(|d| d.dir == target_dir);
     if !is_known_unapproved {
-        eprintln!("[open_terminal_for_approval] 알 수 없거나 이미 승인된 디렉토리라 거부합니다: {target_dir}");
-        return;
+        return Err("이미 승인됐거나 앱이 모르는 폴더입니다(목록이 곧 갱신됩니다).".to_string());
     }
-    open_terminal_running("claude", Some(&target_dir), Some(env_without_claude_code_session_markers()));
+    open_terminal_running_checked("claude", Some(&target_dir), Some(env_without_claude_code_session_markers()))
 }
 
 #[cfg(test)]

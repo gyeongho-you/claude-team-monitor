@@ -744,7 +744,12 @@ pub(crate) fn record_failed_launch_dir(dir: &str) {
 }
 
 pub(crate) fn compute_unapproved_dirs(leads: &[LeadRecord]) -> Vec<UnapprovedDir> {
+    // 이 PC에 실제로 없는 폴더(예: 백슬래시가 빠진 "C:UsersPCuser…" 같이 깨진 경로)는 거기서 터미널을
+    // 열 수도 승인할 수도 없어 배너에 띄워 봐야 "눌러도 아무 일 없는" 버튼만 된다 — 목록에서 뺀다.
     compute_unapproved_dirs_with(leads, &check_directory_claude_ready)
+        .into_iter()
+        .filter(|u| std::path::Path::new(&u.dir).is_dir())
+        .collect()
 }
 
 /// 승인 여부를 판단하는 함수를 바꿔 끼울 수 있는 버전 — 시험이 이 PC의 ~/.claude.json 내용에 기대지 않게 하려는 것이다
