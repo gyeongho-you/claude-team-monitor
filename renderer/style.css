@@ -463,6 +463,24 @@ mark.find-match-current { background: var(--accent-2); color: #fff; }
 .chat-turn .chat-answer { color: var(--text); white-space: pre-wrap; margin-left: 8px; border-left: 2px solid var(--border-2); padding-left: 8px; }
 /* sendChatMessage가 응답이 오기 전까지 낙관적으로 얹어두는 말풍선 — 아직 확정된 내용이 아님을
    흐릿하게/기울임으로 표시해서 실제 답변과 구분되게 한다. */
+/* 답변 안의 마크다운(터미널처럼): 덩어리 서식(.chat-md)은 줄바꿈 처리(pre-wrap)를 끄고, 줄 안 서식은 글 사이에 그대로 낀다 */
+.chat-turn .chat-answer .chat-md { white-space: normal; margin: 4px 0; line-height: 1.55; }
+.chat-turn .chat-answer .chat-md > :first-child { margin-top: 0; }
+.chat-turn .chat-answer .chat-md > :last-child { margin-bottom: 0; }
+.chat-turn .chat-answer .chat-md h2, .chat-turn .chat-answer .chat-md h3, .chat-turn .chat-answer .chat-md h4, .chat-turn .chat-answer .chat-md h5, .chat-turn .chat-answer .chat-md h6 { margin: 8px 0 3px; color: var(--text-bright, var(--text)); line-height: 1.35; }
+.chat-turn .chat-answer .chat-md h2 { font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 2px; }
+.chat-turn .chat-answer .chat-md h3 { font-size: 14px; }
+.chat-turn .chat-answer .chat-md h4, .chat-turn .chat-answer .chat-md h5, .chat-turn .chat-answer .chat-md h6 { font-size: 13px; }
+.chat-turn .chat-answer .chat-md ul, .chat-turn .chat-answer .chat-md ol { margin: 3px 0; padding-left: 22px; }
+.chat-turn .chat-answer .chat-md li { margin: 1px 0; }
+.chat-turn .chat-answer .chat-md pre { white-space: pre; background: #252528; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; overflow-x: auto; margin: 4px 0; font-size: 12px; line-height: 1.45; }
+.chat-turn .chat-answer .chat-md pre code { background: none; border: 0; padding: 0; }
+.chat-turn .chat-answer .chat-md blockquote { margin: 4px 0; padding: 1px 10px; border-left: 3px solid var(--border-2); color: var(--text-dim); }
+.chat-turn .chat-answer .chat-md hr { border: 0; border-top: 1px solid var(--border-2); margin: 8px 0; }
+.chat-turn .chat-answer code { background: #2d2d30; border: 1px solid var(--border); padding: 0 4px; border-radius: 3px; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 0.92em; }
+.chat-turn .chat-answer strong { color: var(--text-bright, var(--text)); }
+.chat-turn .chat-answer a[data-url] { color: var(--accent-2); text-decoration: underline; cursor: pointer; }
+.chat-turn .chat-answer img { max-width: 100%; }
 /* 답변 안의 마크다운 표: 글자 줄바꿈(pre-wrap)은 표 안에서 끄고, 넓은 표는 가로 스크롤 */
 .chat-turn .chat-answer .chat-table-wrap { white-space: normal; overflow-x: auto; margin: 6px 0; }
 .chat-turn .chat-answer table { border-collapse: collapse; font-size: 12px; line-height: 1.5; }

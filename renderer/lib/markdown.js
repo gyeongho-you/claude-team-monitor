@@ -129,4 +129,5 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = { renderMarkdown, renderInline, escapeHtmlMd };
 } else {
   (typeof window !== 'undefined' ? window : globalThis).renderMarkdown = renderMarkdown;
+  (typeof window !== 'undefined' ? window : globalThis).renderInline = renderInline; // 채팅 답변이 줄 단위 서식(굵게·코드·링크)에 쓴다
 }

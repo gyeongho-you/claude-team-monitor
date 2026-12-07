@@ -4270,42 +4270,67 @@ function renderQueuedTurnsHtml(leadId) {
 // 뒤바뀔 수 있었다 — 시작할 때 leadId로 한 번만 캡처해서 끝까지 그 값만 쓴다.
 let renderChatSeq = 0;
 
-// 채팅 답변 글: 평소처럼 글자 그대로(줄바꿈 유지) 보여 주되, 마크다운 표(| 로 나눈 줄 + 구분줄)는 터미널처럼 실제 표로 그린다.
-// 표가 아닌 부분은 escapeHtml만 거치고, 표는 앱의 마크다운 변환기(renderMarkdown — 칸 글자를 이스케이프한다)로 만든다. 표가 없으면 이전과 똑같은 결과다.
+// 채팅 답변 글: 터미널처럼 마크다운 서식을 입혀 보여 준다. 줄바꿈은 예전처럼 그대로 두고(pre-wrap), 서식이 없는 줄은 줄 안 서식(굵게 **, 기울임 *, 인라인 코드 `, 링크)만 적용하며,
+// 덩어리 서식(``` 코드 블록, 표, # 제목, 목록, > 인용, --- 구분선)은 앱의 마크다운 변환기(renderMarkdown)로 그린다. 두 변환기 모두 입력의 HTML을 먼저 이스케이프하므로 날것 태그가 살아남지 않는다.
 const CHAT_TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const CHAT_LIST_RE = /^\s*(?:[-*+]|\d+[.)])\s+\S/;
+const CHAT_HR_RE = /^\s*([-*_])(\s*\1){2,}\s*$/;
+const chatAnswerCache = new Map(); // 답변 글 → HTML (3초마다 다시 그려도 같은 글은 한 번만 변환한다)
+// lines[i]에서 덩어리 서식이 시작하면 그 덩어리의 끝(제외) 위치와 종류를, 아니면 null
+function chatBlockAt(lines, i) {
+  const line = lines[i];
+  const n = lines.length;
+  let j;
+  if (/^\s*```/.test(line)) { j = i + 1; while (j < n && !/^\s*```/.test(lines[j])) j++; return { end: Math.min(j + 1, n), kind: 'code' }; }
+  if (line.indexOf('|') !== -1 && i + 1 < n && lines[i + 1].indexOf('-') !== -1 && CHAT_TABLE_SEP_RE.test(lines[i + 1])) {
+    j = i + 2;
+    while (j < n && lines[j].trim() && lines[j].indexOf('|') !== -1) j++;
+    return { end: j, kind: 'table' };
+  }
+  if (/^#{1,6}\s+\S/.test(line)) return { end: i + 1, kind: 'heading' };
+  if (CHAT_HR_RE.test(line)) return { end: i + 1, kind: 'hr' };
+  if (/^\s*>/.test(line)) { j = i; while (j < n && /^\s*>/.test(lines[j])) j++; return { end: j, kind: 'quote' }; }
+  if (CHAT_LIST_RE.test(line)) {
+    // 목록은 같은 종류(글머리표/번호)인 동안 한 덩어리 — 맨 앞 칸에서 종류가 바뀌면 새 목록으로 나눈다(변환기는 한 덩어리를 첫 항목의 종류로만 그린다)
+    const topKind = /^\s*\d/.test(line) ? 'ol' : 'ul';
+    j = i;
+    while (j < n && CHAT_LIST_RE.test(lines[j]) && !CHAT_HR_RE.test(lines[j])) {
+      if (!/^\s/.test(lines[j]) && (/^\d/.test(lines[j]) ? 'ol' : 'ul') !== topKind) break;
+      j++;
+    }
+    return { end: j, kind: 'list' };
+  }
+  return null;
+}
 function chatAnswerHtml(text) {
   const src = String(text == null ? '' : text);
-  if (src.indexOf('|') === -1 || typeof renderMarkdown !== 'function') return escapeHtml(src);
+  if (typeof renderMarkdown !== 'function' || typeof renderInline !== 'function') return escapeHtml(src);
+  const cached = chatAnswerCache.get(src);
+  if (cached !== undefined) return cached;
   const lines = src.split('\n');
-  const parts = []; // 글자 덩어리와 표 덩어리를 차례로 담는다
+  const parts = []; // 글자 덩어리({t:'text', lines})와 서식 덩어리({t:'block', kind, v})를 차례로 담는다
   let buf = [];
   const flush = () => { if (buf.length) { parts.push({ t: 'text', v: buf.join('\n') }); buf = []; } };
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.indexOf('|') !== -1 && i + 1 < lines.length && lines[i + 1].indexOf('-') !== -1 && CHAT_TABLE_SEP_RE.test(lines[i + 1])) {
-      const block = [line, lines[i + 1]];
-      let j = i + 2;
-      while (j < lines.length && lines[j].trim() && lines[j].indexOf('|') !== -1) block.push(lines[j++]);
-      flush();
-      parts.push({ t: 'table', v: block.join('\n') });
-      i = j - 1;
-    } else {
-      buf.push(line);
-    }
+    const b = chatBlockAt(lines, i);
+    if (b) { flush(); parts.push({ t: 'block', kind: b.kind, v: lines.slice(i, b.end).join('\n') }); i = b.end - 1; }
+    else buf.push(lines[i]);
   }
   flush();
   let html = '';
   parts.forEach((part, k) => {
-    if (part.t === 'table') {
-      html += '<div class="chat-table-wrap">' + renderMarkdown(part.v) + '</div>';
+    if (part.t === 'block') {
+      html += '<div class="chat-md' + (part.kind === 'table' ? ' chat-table-wrap' : '') + '">' + renderMarkdown(part.v) + '</div>';
     } else {
-      // 표 바로 앞뒤의 줄바꿈은 표 자체가 줄을 바꾸므로 한 번씩 덜어 낸다(빈 줄이 하나 더 생기지 않게)
+      // 덩어리 바로 앞뒤의 줄바꿈은 덩어리 자체가 줄을 바꾸므로 한 번씩 덜어 낸다(빈 줄이 하나 더 생기지 않게)
       let v = part.v;
       if (k > 0) v = v.replace(/^\n/, '');
       if (k < parts.length - 1) v = v.replace(/\n$/, '');
-      html += escapeHtml(v);
+      html += v.split('\n').map(renderInline).join('\n');
     }
   });
+  if (chatAnswerCache.size > 600) chatAnswerCache.clear();
+  chatAnswerCache.set(src, html);
   return html;
 }
 async function renderChat() {
@@ -4578,6 +4603,8 @@ chatFindCloseBtn.addEventListener('click', closeChatFindBar);
 // 통째로 다시 그리므로, 다른 곳(leadMembersChipsEl/fileListContentEl)과 같은 패턴으로 위임 리스너
 // 하나만 걸어둔다.
 chatTranscriptEl.addEventListener('click', async e => {
+  const mdLink = e.target.closest('a[data-url]'); // 답변 안의 링크(보고서·PR 주소 등)는 기본 브라우저로 연다
+  if (mdLink) { e.preventDefault(); try { await window.api.openExternalUrl(mdLink.dataset.url); } catch (err) { console.error('링크 열기 실패:', err); } return; }
   const deleteStuckBtn = e.target.closest('[data-delete-stuck]');
   if (deleteStuckBtn) {
     unstickInFlightTurn(deleteStuckBtn.dataset.deleteLead, deleteStuckBtn.dataset.deleteStuck);
