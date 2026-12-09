@@ -313,3 +313,9 @@ test('cfile: 잘못된·악의적 요청(허용 안 된 저장소, 이상한 커
   assert.ok(!fs.existsSync(path.join(ctx.lead, 'pwned.txt')), 'git 옵션이 실행되면 안 된다');
   fs.rmSync(ctx.base, { recursive: true, force: true });
 });
+
+test('변경 내용 칸이 열리면 낮은 칸(화면 분할)에서도 최소 높이를 지키고 위쪽이 넘치면 스스로 스크롤한다', () => {
+  // 위쪽(저장소·설명·그래프 제목줄)이 flex:none이면 칸이 낮을 때 변경 내용 칸이 0에 가깝게 눌려 아래가 검게 비어 보였다.
+  assert.match(SCRIPT, /#app\.dopen:not\(\.dmax\):not\(\.dfix\) #top\{[^}]*max-height:48%;[^}]*overflow-y:auto/);
+  assert.match(SCRIPT, /#app\.dopen:not\(\.dmax\):not\(\.dfix\) #detail\{[^}]*min-height:42%/);
+});

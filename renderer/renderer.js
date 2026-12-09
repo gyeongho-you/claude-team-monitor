@@ -2859,6 +2859,7 @@ function frameMain() {
     + '.sph{flex:none;height:7px;margin:1px 0;cursor:row-resize;touch-action:none;position:relative;background:transparent}.sph::after{content:"";position:absolute;left:30%;right:30%;top:3px;height:2px;border-radius:1px;background:var(--border-2)}.sph:hover::after,.sph.drag::after{background:var(--accent)}'
     + '#pane[style*="display: none"]+#sph1{display:none}#app:not(.dopen) #sph2,#app.dmax #sph2{display:none}'
     + '#app.dopen:not(.dfix) #scroll{flex:0 1 auto;max-height:45%}'
+    + '#app.dopen:not(.dmax):not(.dfix) #top{flex:0 1 auto;max-height:48%;overflow-y:auto}#app.dopen:not(.dmax):not(.dfix) #detail{min-height:42%}' // 칸이 낮아도(화면 분할) 변경 내용 칸이 최소한 이만큼은 보이게 — 위쪽(저장소·설명·그래프 제목줄)이 넘치면 스스로 스크롤한다
     + '#detail{flex:1 1 0;min-height:0;display:flex;flex-direction:column;border-top:2px solid var(--border-2);margin-top:4px}#detail[hidden]{display:none}'
     + '#dtool{flex:none;display:flex;flex-wrap:wrap;gap:4px 6px;align-items:center;padding:3px 0;border-bottom:1px solid var(--border);font-size:11px}.dtitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#dtool .chips{flex-basis:100%}'
     + '#dbody{flex:1;min-height:0;overflow:auto;padding-top:4px}.chips{display:flex;flex-wrap:wrap;gap:4px}'
@@ -6092,10 +6093,7 @@ function renderUnapprovedDirs(items) {
         await window.api.openTerminalForApproval(btn.dataset.approveDir);
       } catch (err) {
         console.error('승인용 터미널 열기 실패:', err);
-        alert('터미널을 열지 못했습니다.
-' + (err && err.message ? err.message : String(err)) + '
-
-직접 터미널에서 그 폴더로 이동해 claude를 한 번 실행해 주세요.');
+        alert('터미널을 열지 못했습니다.\n' + (err && err.message ? err.message : String(err)) + '\n\n직접 터미널에서 그 폴더로 이동해 claude를 한 번 실행해 주세요.');
       } finally {
         // 승인 여부는 다음 폴링이 자동으로 다시 확인해서 목록에서 빼주므로, 여기서 직접 지우지
         // 않는다 — 사용자가 터미널에서 실제로 승인을 눌러야만 없어져야 한다.
