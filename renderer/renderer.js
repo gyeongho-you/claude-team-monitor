@@ -2511,7 +2511,9 @@ function frameMain() {
     var title = el('b', 'dtitle', nm.slice(nm.lastIndexOf('/') + 1)); title.title = nm; dtool.appendChild(title);
     dtool.appendChild(iconBtn('✎', 'VS Code로 열기', function () { ctm.editor(join(R.top, DV.path)); }));
     dtool.appendChild(iconBtn('📂', '탐색기에서 보기', function () { ctm.reveal(join(R.top, DV.path)); }));
-    dtool.appendChild(iconBtn(DV.max ? '⤡' : '⤢', DV.max ? '그래프도 같이 보기' : '변경 내용을 크게 보기(그래프 숨김)', function () { DV.max = !DV.max; appEl.classList.toggle('dmax', DV.max); renderDetailTool(); saveState(); }));
+    var mb = iconBtn(DV.max ? '⤡ 원래 크기' : '⤢ 크게', DV.max ? '그래프도 같이 보기(원래 크기로)' : '변경 내용을 크게 보기(그래프 숨김)', function () { DV.max = !DV.max; appEl.classList.toggle('dmax', DV.max); renderDetailTool(); saveState(); });
+    if (DV.max) { mb.style.background = 'var(--accent)'; mb.style.color = '#fff'; } // 크게 보는 중이면 눈에 띄게 칠한다
+    dtool.appendChild(mb);
     dtool.appendChild(iconBtn('✕', '변경 내용 닫기', function () { closeDetail(false); }));
     var tabs = el('div', 'chips');
     function tabBtn(mode, text, tip) { var b = el('button', 'chip' + (DV.mode === mode ? ' on' : ''), text); b.title = tip; b.addEventListener('click', function () { DV.mode = mode; renderDetailTool(); renderDetailBody(); saveState(); }); tabs.appendChild(b); }
