@@ -2,7 +2,7 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 `package.json`/`Cargo.toml`/`tauri.conf.json`의 숫자와 같습니다.
 
-## [미출시]
+## [0.2.6] — 2026-12-09
 
 ### 바뀐 점
 - **깃 그래프 변경 내용의 전체화면 버튼 표시**: 크게 보는 중인지 한눈에 알 수 있게, 평소엔 "⤢ 크게", 크게 보는 중엔 파란 "⤡ 원래 크기"로 바뀐다.
