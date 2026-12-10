@@ -229,14 +229,24 @@ fn mcp_server_command() -> String {
 
 /// buildMemberSpawnCliArgs(main.ts)와 동일.
 pub fn build_member_spawn_cli_args() -> Vec<String> {
-    let config = serde_json::json!({
-        "mcpServers": {
-            MEMBER_SPAWN_MCP_SERVER_NAME: {
-                "command": mcp_server_command(),
-                "args": [crate::mcp_server::MCP_SERVER_FLAG],
-            }
-        }
-    });
+    build_member_spawn_cli_args_with(None)
+}
+
+/// token이 있으면 앱 안의 HTTP MCP 서버(mcp_http.rs)로, 없으면 예전 stdio(exe 실행) 방식으로 붙는 설정을 만든다.
+/// `${VAR}` 치환은 --bg에서 동작하지 않음을 실측으로 확인해서 url/토큰을 값 그대로 넣는다. 이 설정은 --resume 때 세션에 저장된 채로 재사용되므로 포트·토큰이 안 바뀌어야 한다.
+pub fn build_member_spawn_cli_args_with(token: Option<&str>) -> Vec<String> {
+    let server = match token {
+        Some(t) => serde_json::json!({
+            "type": "http",
+            "url": format!("http://127.0.0.1:{}/mcp", crate::mcp_http::port()),
+            "headers": { "Authorization": format!("Bearer {t}") },
+        }),
+        None => serde_json::json!({
+            "command": mcp_server_command(),
+            "args": [crate::mcp_server::MCP_SERVER_FLAG],
+        }),
+    };
+    let config = serde_json::json!({ "mcpServers": { MEMBER_SPAWN_MCP_SERVER_NAME: server } });
     vec![
         "--mcp-config".to_string(),
         config.to_string(),
@@ -254,11 +264,18 @@ pub const SECRET_MODE_CLI_ARGS: [&str; 2] = ["--setting-sources", "project,local
 pub struct FreshLaunchArgs {
     secret: bool,
     resume_session_id: Option<String>,
+    /// HTTP MCP 토큰(앱 안의 HTTP 서버가 열려 있을 때만 발급)
+    mcp_token: Option<String>,
 }
 
 impl FreshLaunchArgs {
     pub fn new() -> Self {
-        Self::default()
+        Self { mcp_token: if crate::mcp_http::is_active() { Some(crate::mcp_http::issue_token()) } else { None }, ..Self::default() }
+    }
+
+    /// 이 launch의 HTTP MCP 토큰 — 세션이 뜨고 sessionId를 알게 되면 mcp_http::bind_token으로 묶어야 한다.
+    pub fn mcp_token(&self) -> Option<String> {
+        self.mcp_token.clone()
     }
 
     pub fn secret(mut self, secret: bool) -> Self {
@@ -278,7 +295,7 @@ impl FreshLaunchArgs {
 
     pub fn into_flags(self) -> Vec<String> {
         let mut flags = vec!["--bg".to_string()];
-        flags.extend(build_member_spawn_cli_args());
+        flags.extend(build_member_spawn_cli_args_with(self.mcp_token.as_deref()));
         if self.secret {
             flags.extend(SECRET_MODE_CLI_ARGS.iter().map(|s| s.to_string()));
         }
@@ -347,7 +364,9 @@ pub async fn restart_lead(internal_id: String, instruction: String) -> RestartLe
 
     // 재시작은 완전히 새 세션(--resume이 아님)이라 SECRET_MODE_CLI_ARGS도 이 시점에 다시 실어야
     // 한다(resumeLead와 정반대 요구사항, A-1 참고).
-    let mut flags = FreshLaunchArgs::new().secret(current.secret.unwrap_or(false)).into_flags();
+    let launch_args = FreshLaunchArgs::new().secret(current.secret.unwrap_or(false));
+    let mcp_token = launch_args.mcp_token();
+    let mut flags = launch_args.into_flags();
     // 새 세션이라 저장된 옵션이 없다 — 지금 쓰던 모델을 이어받게 한다(안 하면 기본 모델로 돌아간다).
     if let Some(model) = crate::session_model::read_model(&current.id) {
         flags.splice(1..1, ["--model".to_string(), model]);
@@ -361,6 +380,9 @@ pub async fn restart_lead(internal_id: String, instruction: String) -> RestartLe
         };
     };
     let new_session_id = find_session_id_by_short_id_retrying(&new_id).await.unwrap_or_else(|| new_id.clone());
+    if let Some(t) = &mcp_token {
+        crate::mcp_http::bind_token(t, &new_session_id);
+    }
 
     let new_id_for_lock = new_id.clone();
     let new_session_id_for_lock = new_session_id.clone();
@@ -627,7 +649,9 @@ pub async fn launch_team_lead(target_dir: String, instruction: String, label: Op
     let (approved_members, approved_text) = approved_member_briefing(&target_dir);
     let prompt = format!("/team-lead {instruction}\n\n{approved_text}{}{}", crate::app_skills::prompt_section(), crate::side_panel::prompt_section());
 
-    let flags = FreshLaunchArgs::new().secret(secret).into_flags();
+    let launch_args = FreshLaunchArgs::new().secret(secret);
+    let mcp_token = launch_args.mcp_token();
+    let flags = launch_args.into_flags();
     let Some(id) = run_claude_bg(flags, resolve_long_prompt(&prompt), target_dir.clone()).await else {
         if !readiness.ready {
             crate::live_rows::record_failed_launch_dir(&target_dir);
@@ -647,6 +671,9 @@ pub async fn launch_team_lead(target_dir: String, instruction: String, label: Op
     };
 
     let session_id = find_session_id_by_short_id_retrying(&id).await.unwrap_or_else(|| id.clone());
+    if let Some(t) = &mcp_token {
+        crate::mcp_http::bind_token(t, &session_id);
+    }
     let trimmed_label = label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
 
     let record = LeadRecord {
@@ -740,7 +767,9 @@ pub async fn fork_session_as_lead(session_id: String, cwd: String) -> Option<Str
         return queue_lead_operation(&queue_key, move || resume_lead(internal_id, message)).await;
     }
 
-    let flags = FreshLaunchArgs::new().resume_session_id(session_id).into_flags();
+    let launch_args = FreshLaunchArgs::new().resume_session_id(session_id);
+    let mcp_token = launch_args.mcp_token();
+    let flags = launch_args.into_flags();
     let id = run_claude_bg(
         flags,
         "지금 이 대화를 Claude Team Monitor로 가져왔습니다(별도 복사본, 원본 세션과는 별개). 계속 진행하세요.".to_string(),
@@ -748,6 +777,9 @@ pub async fn fork_session_as_lead(session_id: String, cwd: String) -> Option<Str
     )
     .await?;
     let new_session_id = find_session_id_by_short_id_retrying(&id).await.unwrap_or_else(|| id.clone());
+    if let Some(t) = &mcp_token {
+        crate::mcp_http::bind_token(t, &new_session_id);
+    }
     let (approved_members, _) = approved_member_briefing(&cwd);
 
     // E-2: 위 두 await(run_claude_bg/find_session_id_by_short_id) 동안 최대 수십 초가 지날 수

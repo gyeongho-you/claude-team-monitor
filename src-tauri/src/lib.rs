@@ -16,6 +16,7 @@ mod favorites;
 mod git_diff;
 mod json_file;
 pub mod mcp_server;
+mod mcp_http;
 mod lead_admin;
 mod lead_lifecycle;
 mod live_rows;
@@ -168,6 +169,8 @@ pub fn run() {
       side_panel::pin_scripts_flag_at_startup();
       // ~/.claude에 쌓이는 claude OAuth 갱신 잠금의 오래된 임시 파일을 보수적으로 정리한다(oauth_tmp_cleanup.rs 참고).
       oauth_tmp_cleanup::spawn_background();
+      // 팀원 생성 MCP를 127.0.0.1 고정 포트로도 제공한다(mcp_http.rs 참고) — 못 열면 stdio 방식 유지.
+      mcp_http::start();
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()

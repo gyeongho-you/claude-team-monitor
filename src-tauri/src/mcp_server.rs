@@ -49,6 +49,10 @@ pub trait Backend {
     fn random_hex8(&self) -> String;
     fn new_uuid(&self) -> String;
     fn cwd(&self) -> String;
+    /// HTTP 방식에서 토큰으로 알아낸 호출 팀장의 sessionId(stdio는 부모 pid로 찾으므로 None)
+    fn caller_session_id(&self) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -166,6 +170,9 @@ fn lead_session_id(lead: &Value) -> &str {
 
 /// 이 서버를 띄운 claude 세션을 `claude agents --json`에서 찾는다.
 fn find_calling_agent(be: &dyn Backend) -> Option<AgentEntry> {
+    if let Some(sid) = be.caller_session_id() {
+        return be.agents().ok()?.into_iter().find(|a| a.session_id == sid);
+    }
     let ppid = be.parent_pid()?;
     be.agents().ok()?.into_iter().find(|a| a.pid == Some(ppid))
 }
@@ -466,6 +473,47 @@ impl Backend for RealBackend {
     fn cwd(&self) -> String {
         std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
     }
+}
+
+/// HTTP 방식: 토큰으로 식별한 팀장 세션(session_id)의 요청을 처리한다. 빈 문자열이면 호출자 식별 없이 처리(initialize/tools/list용).
+pub fn handle_message_for_session(session_id: &str, msg: &Value) -> Option<Value> {
+    struct SessionBackend(String);
+    impl Backend for SessionBackend {
+        fn agents(&self) -> Result<Vec<AgentEntry>, String> {
+            RealBackend.agents()
+        }
+        fn parent_pid(&self) -> Option<i64> {
+            None
+        }
+        fn leads_path(&self) -> PathBuf {
+            RealBackend.leads_path()
+        }
+        fn members_dir(&self) -> PathBuf {
+            RealBackend.members_dir()
+        }
+        fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Option<String> {
+            RealBackend.spawn_bg(flags, prompt, cwd)
+        }
+        fn dir_not_ready_reason(&self, dir: &str) -> Option<String> {
+            RealBackend.dir_not_ready_reason(dir)
+        }
+        fn now_ms(&self) -> i64 {
+            RealBackend.now_ms()
+        }
+        fn random_hex8(&self) -> String {
+            RealBackend.random_hex8()
+        }
+        fn new_uuid(&self) -> String {
+            RealBackend.new_uuid()
+        }
+        fn cwd(&self) -> String {
+            RealBackend.cwd()
+        }
+        fn caller_session_id(&self) -> Option<String> {
+            Some(self.0.clone()).filter(|s| !s.is_empty())
+        }
+    }
+    handle_message(&SessionBackend(session_id.to_string()), msg)
 }
 
 /// 이 프로세스를 띄운 부모(claude 세션)의 pid.
