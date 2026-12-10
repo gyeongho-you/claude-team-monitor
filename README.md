@@ -9,7 +9,7 @@
 핵심은 **팀장 1명이 여러 repo에 팀원을 띄워 작업을 나누고, 결과를 종합해서 보고**하는 구조입니다. 이 저장소는 그 구조를 실제로 쓸 수 있게 해주는 두 가지를 담고 있습니다:
 
 - **Claude Code 스킬**(`resources/skills/team-lead/SKILL.md`) — 팀장 세션이 따르는 행동 지침
-- **MCP 서버** — 팀원 생성·자기등록을 위한 툴(`spawn_team_member`, `register_as_lead`, `list_leads`). 앱 실행 파일이 `--mcp-server`로 직접 맡습니다(`src-tauri/src/mcp_server.rs`, Node.js 불필요). 같은 동작의 Node 버전(`src/mcp/teamMemberServer.ts`)도 앱 없이 쓰는 경우를 위해 남아 있습니다.
+- **MCP 서버** — 팀원 생성·자기등록을 위한 툴(`spawn_team_member`, `register_as_lead`, `list_leads`). 앱으로 띄운 팀장은 **앱이 `127.0.0.1` 로컬 포트로 직접 제공하는 HTTP MCP**(`src-tauri/src/mcp_http.rs`)에 붙습니다. 앱 없이 쓰는 경우에는 앱 실행 파일이 `--mcp-server`로 맡는 stdio 방식(`src-tauri/src/mcp_server.rs`, Node.js 불필요)을 쓰고, 같은 동작의 Node 버전(`src/mcp/teamMemberServer.ts`)도 남아 있습니다. 세 방식의 도구 동작은 같습니다.
 
 데스크톱 앱(Tauri)은 이 위에 얹은 **부가 기능**입니다 — 여러 팀장/팀원을 화면 하나로 모아 보여주고, 승인 요청에 버튼으로 응답하고, 대화 히스토리를 관리하는 용도입니다. **앱 없이 스킬+MCP만으로도 동작**합니다.
 
@@ -94,6 +94,15 @@ npm run tauri:build:release     # 설치 파일(NSIS): src-tauri/target/release/
 - 팀장/팀원 등록 정보는 `~/.claude/claude-team-monitor/`(leads.json, members/) 밑에, 즐겨찾기·설정 등은 OS별 앱 데이터 폴더(Windows는 `%APPDATA%\claude-team-monitor\`) 밑에 저장됩니다.
 - 로그는 `%APPDATA%\claude-team-monitor\app.log`에 남고, 크기가 커지면 자동으로 이전 파일로 넘깁니다.
 
+### 팀장이 앱에 붙는 방식 (로컬 HTTP 포트)
+앱을 실행하면 `127.0.0.1:47821`(환경변수 `CTM_MCP_PORT`로 변경)에서 팀원 생성 MCP를 제공합니다. 앱으로 새로 시작하거나 재시작한 팀장은 이 포트에 붙습니다.
+
+- **왜**: 예전에는 팀장 세션이 이어질 때마다 앱 exe를 새 프로세스로 띄웠고, 서명 없는 exe의 새 실행마다 일부 백신(예: V3의 클라우드 평판 탐지)이 팝업을 띄웠습니다. 포트 방식은 새 exe 실행이 없습니다.
+- **앱이 꺼져 있으면** 이 방식의 팀장은 팀원 생성·팀장 조회 도구를 쓸 수 없습니다. 앱을 다시 켜면 포트와 토큰이 그대로라 이어집니다.
+- **보안**: `127.0.0.1`에만 바인딩(다른 PC에서 접근 불가), 팀장마다 다른 무작위 Bearer 토큰이 없으면 401, Host가 다르거나 Origin 헤더가 있으면 403, 요청 크기·시간 제한. 토큰 표는 `%APPDATA%\claude-team-monitor\mcp-tokens.json`입니다. 자세한 내용은 [SECURITY.md](SECURITY.md)를 보세요.
+- **포트를 못 열면**(다른 프로그램이 47821을 쓰는 중 등) 앱이 알아서 예전 stdio 방식으로 되돌아갑니다. 이 경우 `app.log`에 이유가 남습니다.
+- **이미 떠 있던 팀장**은 저장된 연결 설정(`~/.claude/jobs/<id>/state.json`의 `respawnFlags`)을 그대로 씁니다. 포트 방식으로 바꾸려면 팀장을 재시작하세요.
+
 ### 오른쪽 패널과 스크립트 (고급 기능)
 앱 설정에서 오른쪽 패널에 보고서 링크 목록, 직접 쓴 글, 팀장이 채우는 글, AI가 정리한 글, **내가 만든 스크립트의 실행 결과**를 띄울 수 있습니다.
 
@@ -108,7 +117,9 @@ npm run tauri:build:release     # 설치 파일(NSIS): src-tauri/target/release/
 |---|---|
 | 화면 위에 "claude CLI를 찾지 못했습니다" | 터미널에서 `claude --version`이 되는지 확인. 앱을 Dock/시작 메뉴로 연 경우 PATH가 다를 수 있으니 터미널에서 `claude`가 되는 것을 확인한 뒤 앱을 다시 시작 |
 | "이 claude CLI에서 앱이 쓰는 기능을 찾지 못했습니다" | claude CLI가 바뀐 것입니다. 앱을 업데이트하거나 검증된 claude 2.1.x를 쓰세요(`claude update`로 올렸다면 되돌리기) |
-| 팀원이 안 만들어짐 | 팀장 세션에서 `spawn_team_member` 도구가 보이는지, 그 디렉토리가 사전 승인됐는지 확인. `app.log`도 확인 |
+| 팀원이 안 만들어짐 | 팀장 세션에서 `spawn_team_member` 도구가 보이는지, 그 디렉토리가 사전 승인됐는지 확인. **앱이 켜져 있는지**(포트 방식은 앱이 꺼지면 도구가 안 됨)와 `app.log`도 확인 |
+| "터미널에서 승인하기"를 눌러도 터미널이 안 열림 | 그 폴더가 이 PC에 없으면 열지 않고 이유를 알려 줍니다. 앱을 최신 버전으로 올리세요 |
+| 승인은 했는데 팀원이 안 뜸 | 앱 승인과 claude의 워크스페이스 신뢰는 별개입니다. 그 폴더에서 터미널로 `claude`를 한 번 실행해 신뢰를 눌러 주세요(앱이 승인 알림에 이 안내를 덧붙입니다) |
 | "스크립트 슬롯이 Node.js를 쓰는데 찾지 못했습니다" | Node.js 18+ 설치, 또는 그 슬롯의 실행 환경을 Python/셸로 바꾸기 |
 | 팀장을 띄웠는데 아무것도 안 보임 | 그 디렉토리의 워크스페이스 신뢰 승인(위 "처음 실행할 때") |
 | 새 claude 버전 이후 이상함 | 화면의 "검증하지 않은 버전" 안내 확인, `app.log` 확인 |
@@ -118,7 +129,7 @@ npm run tauri:build:release     # 설치 파일(NSIS): src-tauri/target/release/
 
 ## 방법 B — 앱 없이 스킬 + MCP만 쓰기
 
-터미널에서 `claude` CLI만으로 팀장을 굴리고 싶을 때의 최소 설정입니다. MCP 서버는 두 가지 중 하나를 고르면 됩니다 — **앱 실행 파일**(`Claude Team Monitor.exe --mcp-server`, Node.js 불필요) 또는 **Node 번들**(`dist/teamMemberServer.js`, Node.js 18+ 필요).
+터미널에서 `claude` CLI만으로 팀장을 굴리고 싶을 때의 최소 설정입니다. 앱을 켜 두지 않으므로 앱의 HTTP 포트 방식은 쓰지 않고, MCP 서버는 두 가지 중 하나를 고르면 됩니다 — **앱 실행 파일**(`Claude Team Monitor.exe --mcp-server`, Node.js 불필요) 또는 **Node 번들**(`dist/teamMemberServer.js`, Node.js 18+ 필요).
 
 ### 1. 스킬 설치
 ```bash
