@@ -111,11 +111,23 @@ section h2, .section-header h2 { font-size: 12px; text-transform: uppercase; col
 .session-card.status-busy {
   border-left-color: var(--warning);
   border-left-width: 4px;
+  position: relative;
+}
+/* 깜빡이는 테두리는 투명도만 움직인다 — box-shadow를 직접 움직이면 매 프레임 다시 그려서, 대화가 긴 화면에서 CPU 코어의 절반을 계속 썼다. */
+.session-card.status-busy::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 0 3px rgba(220, 220, 154, 0.45);
+  opacity: 0;
+  will-change: opacity;
   animation: pulse-busy 1.6s ease-in-out infinite;
 }
 @keyframes pulse-busy {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(220, 220, 154, 0.45); }
-  50% { box-shadow: 0 0 0 5px rgba(220, 220, 154, 0); }
+  0%, 100% { opacity: 0; }
+  50% { opacity: 1; }
 }
 .session-card.status-blocked { border-left-color: var(--danger); }
 .session-card.status-done { border-left-color: #555; }
@@ -404,6 +416,8 @@ mark.find-match-current { background: var(--accent-2); color: #fff; }
 .chat-background-text { color: var(--text-muted); font-size: 12px; }
 .chat-working-text {
   color: var(--warning);
+  display: inline-block;
+  will-change: opacity;
   animation: pulse-text 1.4s ease-in-out infinite;
 }
 @keyframes pulse-text {
@@ -451,7 +465,8 @@ mark.find-match-current { background: var(--accent-2); color: #fff; }
 .emergency-stop-btn:hover { background: #6a3232; }
 .emergency-stop-warning { color: var(--warning); }
 #emergency-stop-yes-btn { background: var(--danger-strong); color: #fff; }
-.chat-turn { margin-bottom: 10px; }
+/* content-visibility: 화면 밖 턴은 배치 계산을 건너뛴다 — 수백 턴짜리 대화를 다시 그릴 때 1초 가까이 멈추던 것을 수십 ms로 줄인다. */
+.chat-turn { margin-bottom: 10px; content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .chat-turn .chat-time { color: var(--text-dim); font-size: 10px; }
 /* 표시(▸·🔔)와 글자를 나란히 놓는다 — 표시는 첫 줄에만 있고, 줄바꿈·접힌 아랫줄은 첫 줄 글자가 시작하는 칸에 맞춰진다. */
 .chat-turn .chat-prompt { color: var(--accent-3); margin: 2px 0; display: flex; align-items: flex-start; gap: 0.5em; }

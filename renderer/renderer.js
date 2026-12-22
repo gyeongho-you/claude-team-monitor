@@ -3919,7 +3919,7 @@ async function selectLead(leadId) {
   formMode = 'none';
   hideModal(restartLeadPanelEl);
   hideModal(endWorkPanelEl);
-  chatTranscriptEl.innerHTML = ''; // 새 팀장의 대화를 불러오는 동안 이전 팀장의 대화가 잠깐 보이는 걸 막는다
+  setChatHtml(''); // 새 팀장의 대화를 불러오는 동안 이전 팀장의 대화가 잠깐 보이는 걸 막는다
   await renderChat();
   // "이 팀장 전용" 템플릿 드롭다운은 selectedLeadId 기준으로 걸러지므로, 팀장을 바꿀 때마다
   // 다시 그려야 한다 — 안 그러면 예전에 선택돼있던(혹은 없던) 팀장 기준으로 필터링된 채 굳어버린다.
@@ -4336,6 +4336,16 @@ function chatAnswerHtml(text) {
   chatAnswerCache.set(src, html);
   return html;
 }
+// 대화창에 마지막으로 써 넣은 HTML. 3초 폴링마다 내용이 같아도 통째로 다시 그리면, 긴 대화(수백 턴)에서는 한 번에 1~2초씩
+// 화면이 멈춰 입력이 안 먹는다 — 같으면 DOM을 건드리지 않는다. 대화창의 내용을 바꿀 때는 항상 이 함수를 거쳐야 한다.
+let chatRenderedHtml = '';
+function setChatHtml(html) {
+  if (html === chatRenderedHtml) return false;
+  chatRenderedHtml = html;
+  chatTranscriptEl.innerHTML = html;
+  return true;
+}
+
 async function renderChat() {
   syncChatDraft();
   updateChatTarget();
@@ -4344,7 +4354,7 @@ async function renderChat() {
   renderLeadMemberChips();
   const leadId = selectedLeadId;
   if (!leadId) {
-    chatTranscriptEl.innerHTML = ''; // 선택이 풀렸는데 예전 대화가 그대로 남아있으면 안 된다
+    setChatHtml(''); // 선택이 풀렸는데 예전 대화가 그대로 남아있으면 안 된다
     return;
   }
   let transcript;
@@ -4352,7 +4362,7 @@ async function renderChat() {
     transcript = await window.api.getLeadTranscript(leadId);
   } catch (err) {
     if (mySeq !== renderChatSeq) return; // 더 최신 renderChat() 호출이 이미 시작됐다 — 이 결과는 버린다
-    chatTranscriptEl.innerHTML = `<p style="color:#f14c4c">대화 기록을 불러오지 못했습니다: ${escapeHtml(errMsg(err))}</p>`;
+    setChatHtml(`<p style="color:#f14c4c">대화 기록을 불러오지 못했습니다: ${escapeHtml(errMsg(err))}</p>`);
     return;
   }
 
@@ -4434,10 +4444,11 @@ async function renderChat() {
   // 계속 끌어내린다 — 이미 맨 아래 근처에 있을 때만("계속 따라가기") 다시 맨 아래로 붙인다.
   const wasNearBottom = chatTranscriptEl.scrollHeight - chatTranscriptEl.scrollTop - chatTranscriptEl.clientHeight < 40;
 
+  let html;
   if (!transcript || transcript.length === 0) {
-    chatTranscriptEl.innerHTML = '<p style="color:#777">아직 대화 기록이 없습니다 (첫 응답을 기다리는 중일 수 있습니다).</p>' + queuedTurnHtml + busyBanner + pendingChoiceHtml;
+    html = '<p style="color:#777">아직 대화 기록이 없습니다 (첫 응답을 기다리는 중일 수 있습니다).</p>' + queuedTurnHtml + busyBanner + pendingChoiceHtml;
   } else {
-    chatTranscriptEl.innerHTML = transcript.map(t => `
+    html = transcript.map(t => `
       <div class="chat-turn">
         <div class="chat-time">${escapeHtml(t.time)}</div>
         ${renderPromptLineHtml(t.prompt)}
@@ -4445,11 +4456,19 @@ async function renderChat() {
       </div>
     `).join('') + queuedTurnHtml + busyBanner + pendingChoiceHtml;
   }
-  if (wasNearBottom) chatTranscriptEl.scrollTop = chatTranscriptEl.scrollHeight;
+  const redrawn = setChatHtml(html);
+  if (redrawn && wasNearBottom) scrollChatToBottom();
   // innerHTML을 방금 통째로 다시 그려서 이전 하이라이트(<mark>)가 다 사라졌다 — 찾기가 활성 상태면
   // 같은 검색어로 다시 표시해준다(스크롤은 옮기지 않음, refreshChatFindMarks 주석 참고).
-  if (chatFindState.query) refreshChatFindMarks();
+  if (redrawn && chatFindState.query) refreshChatFindMarks();
   updateBusyUI();
+}
+
+// 화면 밖 대화는 높이를 추정치로 잡아 두므로(style.css의 content-visibility), 맨 아래로 내린 뒤 실제 높이가 계산되면 한 번 더 맞춘다.
+function scrollChatToBottom() {
+  const toBottom = () => { chatTranscriptEl.scrollTop = chatTranscriptEl.scrollHeight; };
+  toBottom();
+  requestAnimationFrame(() => { toBottom(); requestAnimationFrame(toBottom); });
 }
 
 // #chat-transcript 안에서 마우스로 뭔가를 하는 동안(텍스트를 드래그로 선택하거나, CSS
