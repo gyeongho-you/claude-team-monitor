@@ -167,6 +167,7 @@
   async function getDiagnostics() { return invoke('get_diagnostics_command'); }
   async function openLogFolder() { return invoke('open_log_folder_command'); }
   async function restartApp() { return invoke('restart_app_command'); }
+  async function appendInputDiag(lines) { return invoke('append_input_diag', { lines }); }
   async function registerPanelFrame(html) { return invoke('register_panel_frame_command', { html }); }
   async function revealPanelPath(path, leadId) { return invoke('reveal_panel_path_command', { path, leadId: leadId || null }); }
   async function openPanelPathInEditor(path, line, leadId) { return invoke('open_panel_path_in_editor_command', { path, line: line == null ? null : line, leadId: leadId || null }); }
@@ -398,6 +399,7 @@
     modifyPanelScript,
     registerPanelFrame,
     restartApp,
+    appendInputDiag,
     checkEnvironment,
     revealPanelPath,
     openPanelPathInEditor,

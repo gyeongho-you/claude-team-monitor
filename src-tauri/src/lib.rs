@@ -14,6 +14,7 @@ mod pasted_images;
 mod retired_members;
 mod favorites;
 mod git_diff;
+mod input_diag;
 mod json_file;
 pub mod mcp_server;
 mod mcp_http;
@@ -134,6 +135,7 @@ pub fn run() {
       diagnostics::open_log_folder_command,
       panel_frames::register_panel_frame_command,
       panel_frames::restart_app_command,
+      input_diag::append_input_diag,
       panel_actions::reveal_panel_path_command,
       panel_actions::open_panel_path_in_editor_command,
       side_panel::clear_panel_script_errors_command,

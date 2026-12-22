@@ -1134,13 +1134,21 @@ function filterPanelItems(items, filter, currentLeadId) {
     return true;
   });
 }
-function panelItemsMarkdown(items, total) {
+function panelItemsMarkdown(items, total, preset) {
   if (!items.length) return total ? '조건에 맞는 항목이 없습니다.' : '';
   const esc = s => String(s).replace(/\[/g, '(').replace(/\]/g, ')');
   const p2 = n => String(n).padStart(2, '0');
-  const stamp = ts => { const d = new Date(ts); return isNaN(d) ? '' : ` · ${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`; };
+  const stamp = ts => { const d = new Date(ts); return isNaN(d) ? '' : `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`; };
+  // 보고서는 생성·수정 시각을 함께 보여 준다(Rust의 report_times와 같은 규칙). PR은 시각 하나.
+  const when = it => {
+    const updated = stamp(it.ts);
+    if (!updated) return '';
+    if (preset === 'github-pr') return ` · ${updated}`;
+    if (Date.parse(it.created) < Date.parse(it.ts)) return ` · 생성 ${stamp(it.created)} · 수정 ${updated}`;
+    return ` · ${it.version > 1 ? '수정' : '생성'} ${updated}`;
+  };
   const head = items.length === total ? `총 ${total}개 · 최신순` : `${total}개 중 ${items.length}개 · 최신순`;
-  return `${head}\n\n` + items.map(it => `- [${esc(it.title)}](${it.url}) — ${esc(it.leadLabel)}${stamp(it.ts)}${it.version > 1 ? ` · v${it.version}` : ''}`).join('\n');
+  return `${head}\n\n` + items.map(it => `- [${esc(it.title)}](${it.url}) — ${esc(it.leadLabel)}${when(it)}${it.version > 1 ? ` · v${it.version}` : ''}`).join('\n');
 }
 function renderPaneFilterBar(p, items) {
   const seen = new Map();
@@ -1472,7 +1480,7 @@ function renderPaneBody(p, slot, c) {
   let md = c.markdown;
   if (auto) {
     renderPaneFilterBar(p, c.items);
-    md = panelItemsMarkdown(filterPanelItems(c.items, p.filter, paneLeadId(p)), c.items.length) || c.markdown;
+    md = panelItemsMarkdown(filterPanelItems(c.items, p.filter, paneLeadId(p)), c.items.length, slot.preset) || c.markdown;
   }
   if (c.format === 'html' && md.trim()) { if (slot.allowJs) renderJsFrame(p.bodyEl, md, paneLeadId(p), 'slot:' + slot.id, 'p' + p.idx); else renderHtmlFrame(p.bodyEl, md); }
   else p.bodyEl.innerHTML = md.trim() ? renderMarkdown(md) : '<p class="empty-hint">아직 내용이 없습니다.</p>';

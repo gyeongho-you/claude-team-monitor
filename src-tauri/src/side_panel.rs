@@ -383,6 +383,9 @@ pub fn prompt_section() -> String {
 pub(crate) struct RawItem {
     pub title: String,
     pub version: u32,
+    /// 처음 게시한 시각
+    pub created: String,
+    /// 마지막으로 게시·수정한 시각
     pub ts: String,
 }
 
@@ -516,7 +519,7 @@ fn process_pr_line(line: &str, items: &mut HashMap<String, RawItem>, pr_ids: &mu
                     _ => String::new(),
                 };
                 for (title, url) in find_pr_links(&text) {
-                    let e = items.entry(url).or_insert(RawItem { title: title.clone(), version: 1, ts: ts.clone() });
+                    let e = items.entry(url).or_insert(RawItem { title: title.clone(), version: 1, created: ts.clone(), ts: ts.clone() });
                     if ts > e.ts {
                         e.ts = ts.clone();
                     }
@@ -543,7 +546,7 @@ pub(crate) fn process_line(preset: &str, line: &str, items: &mut HashMap<String,
             Vec::new()
         };
         for (title, url, version) in found {
-            let e = items.entry(url).or_insert(RawItem { title: title.clone(), version, ts: ts.clone() });
+            let e = items.entry(url).or_insert(RawItem { title: title.clone(), version, created: ts.clone(), ts: ts.clone() });
             if version >= e.version {
                 e.version = version;
                 e.title = title;
@@ -591,6 +594,7 @@ pub(crate) struct CollectedItem {
     pub url: String,
     pub title: String,
     pub version: u32,
+    pub created: String,
     pub ts: String,
     pub lead_label: String,
 }
@@ -609,6 +613,9 @@ fn merge_raw_item(into: &mut HashMap<String, RawItem>, url: String, raw: RawItem
             if raw.version >= e.version {
                 e.version = raw.version;
                 e.title = raw.title;
+            }
+            if raw.created < e.created {
+                e.created = raw.created;
             }
             if raw.ts > e.ts {
                 e.ts = raw.ts;
@@ -636,7 +643,7 @@ fn collect_items_with(preset: &str, leads: &[LeadRecord], selected: Option<&str>
             }
         }
         for (url, raw) in merged {
-            out.push(CollectedItem { lead_id: l.id.clone(), url, title: raw.title, version: raw.version, ts: raw.ts, lead_label: lead_label(l) });
+            out.push(CollectedItem { lead_id: l.id.clone(), url, title: raw.title, version: raw.version, created: raw.created, ts: raw.ts, lead_label: lead_label(l) });
         }
     }
     out.sort_by(|a, b| b.ts.cmp(&a.ts));
@@ -646,6 +653,20 @@ fn collect_items_with(preset: &str, leads: &[LeadRecord], selected: Option<&str>
 
 fn local_time(ts: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(ts).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
+/// 보고서의 "생성 … · 수정 …". 처음 본 게시가 이미 2판 이상이면(최초 게시 기록을 못 본 것) 생성일은 모르므로 수정일만 적는다.
+fn report_times(it: &CollectedItem) -> String {
+    let (created, updated) = (local_time(&it.created), local_time(&it.ts));
+    if updated.is_empty() {
+        String::new()
+    } else if it.created < it.ts {
+        format!("생성 {created} · 수정 {updated}")
+    } else if it.version > 1 {
+        format!("수정 {updated}")
+    } else {
+        format!("생성 {updated}")
+    }
 }
 
 fn md_escape_title(s: &str) -> String {
@@ -659,7 +680,7 @@ pub(crate) fn render_items_markdown(preset: &str, items: &[CollectedItem]) -> St
     let mut out = format!("총 {}개 · 최신순\n\n", items.len());
     for it in items {
         let ver = if it.version > 1 { format!(" · v{}", it.version) } else { String::new() };
-        let when = local_time(&it.ts);
+        let when = if preset == "github-pr" { local_time(&it.ts) } else { report_times(it) };
         let when = if when.is_empty() { String::new() } else { format!(" · {when}") };
         out.push_str(&format!("- [{}]({}) — {}{when}{ver}\n", md_escape_title(&it.title), it.url, md_escape_title(&it.lead_label)));
     }
@@ -1561,19 +1582,22 @@ mod tests {
         assert!(both.iter().any(|i| i.url.ends_with("/BEFORE")));
         // 정렬은 최신순 — 가장 최근 것이 맨 앞
         assert_eq!(both[0].ts, "2026-11-05T02:00:00Z");
+        assert_eq!(shared.created, "2026-11-01T02:00:00Z", "생성 시각은 가장 이른 게시");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn items_render_as_newest_first_markdown_links() {
         let items = vec![
-            CollectedItem { lead_id: "L1".into(), url: "https://claude.ai/artifact/B".into(), title: "새 [보고서]".into(), version: 2, ts: "2026-11-02T01:00:00Z".into(), lead_label: "웹 팀장".into() },
-            CollectedItem { lead_id: "L1".into(), url: "https://claude.ai/artifact/A".into(), title: "옛 보고서".into(), version: 1, ts: "2026-11-01T01:00:00Z".into(), lead_label: "웹 팀장".into() },
+            CollectedItem { lead_id: "L1".into(), url: "https://claude.ai/artifact/B".into(), title: "새 [보고서]".into(), version: 2, created: "2026-11-01T03:00:00Z".into(), ts: "2026-11-02T01:00:00Z".into(), lead_label: "웹 팀장".into() },
+            CollectedItem { lead_id: "L1".into(), url: "https://claude.ai/artifact/A".into(), title: "옛 보고서".into(), version: 1, created: "2026-11-01T01:00:00Z".into(), ts: "2026-11-01T01:00:00Z".into(), lead_label: "웹 팀장".into() },
         ];
         let md = render_items_markdown("artifact-reports", &items);
         assert!(md.starts_with("총 2개 · 최신순"));
         assert!(md.contains("- [새 (보고서)](https://claude.ai/artifact/B) — 웹 팀장") && md.contains(" · v2"), "{md}");
         assert!(!md.contains("v1"), "버전 1은 표시하지 않는다");
+        assert!(md.lines().any(|l| l.contains("/B)") && l.contains("생성 ") && l.contains("수정 ")), "{md}");
+        assert!(md.lines().any(|l| l.contains("/A)") && l.contains("생성 ") && !l.contains("수정 ")), "{md}");
         assert_eq!(render_items_markdown("github-pr", &[]), "아직 모인 PR 링크가 없습니다.");
     }
 
