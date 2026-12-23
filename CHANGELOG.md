@@ -2,7 +2,7 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 `package.json`/`Cargo.toml`/`tauri.conf.json`의 숫자와 같습니다.
 
-## [미출시]
+## [0.2.10] — 2026-12-23
 
 ### 바뀐 점
 - **기본 모델 설정**: 앱 설정 → 모델에서 팀장·팀원의 기본 모델을 고를 수 있다.
