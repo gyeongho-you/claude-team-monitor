@@ -27,12 +27,15 @@ document.getElementById('theme-toggle-btn').addEventListener('click', () => {
   const idleInput = document.getElementById('stall-idle-threshold-input');
   const cooldownInput = document.getElementById('stall-cooldown-input');
   const statusEl = document.getElementById('app-settings-status');
+  const modelSelects = { leadModel: document.getElementById('lead-model-select'), memberModel: document.getElementById('member-model-select') };
+  const modelStatusEl = document.getElementById('model-settings-status');
 
   async function loadIntoInputs() {
     try {
       const settings = await window.api.getSettings();
       idleInput.value = settings.stallIdleThresholdMin;
       cooldownInput.value = settings.stallCooldownMin;
+      for (const [key, el] of Object.entries(modelSelects)) el.value = settings[key] || 'default';
       statusEl.textContent = '';
     } catch (err) {
       statusEl.textContent = `설정을 불러오지 못했습니다: ${err.message || err}`;
@@ -58,6 +61,18 @@ document.getElementById('theme-toggle-btn').addEventListener('click', () => {
     } catch (err) {
       statusEl.textContent = `저장 실패: ${err.message || err}`;
     }
+  }
+  for (const [key, el] of Object.entries(modelSelects)) {
+    el.addEventListener('change', async () => {
+      try {
+        const saved = await window.api.updateSettings({ [key]: el.value });
+        el.value = saved[key];
+        modelStatusEl.textContent = '저장됨';
+        setTimeout(() => { modelStatusEl.textContent = ''; }, 1500);
+      } catch (err) {
+        modelStatusEl.textContent = `저장 실패: ${err.message || err}`;
+      }
+    });
   }
   idleInput.addEventListener('change', () => saveField('stallIdleThresholdMin', idleInput));
   cooldownInput.addEventListener('change', () => saveField('stallCooldownMin', cooldownInput));

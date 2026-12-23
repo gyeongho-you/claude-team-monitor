@@ -368,7 +368,8 @@ pub async fn restart_lead(internal_id: String, instruction: String) -> RestartLe
     let mcp_token = launch_args.mcp_token();
     let mut flags = launch_args.into_flags();
     // 새 세션이라 저장된 옵션이 없다 — 지금 쓰던 모델을 이어받게 한다(안 하면 기본 모델로 돌아간다).
-    if let Some(model) = crate::session_model::read_model(&current.id) {
+    let app_model = crate::settings::load_settings().lead_model;
+    if let Some(model) = crate::session_model::read_model(&current.id).or_else(|| Some(app_model.to_string()).filter(|m| m != "default")) {
         flags.splice(1..1, ["--model".to_string(), model]);
     }
     let Some(new_id) = run_claude_bg(flags, resolve_long_prompt(&prompt), current.target_dir.clone()).await else {
@@ -651,7 +652,11 @@ pub async fn launch_team_lead(target_dir: String, instruction: String, label: Op
 
     let launch_args = FreshLaunchArgs::new().secret(secret);
     let mcp_token = launch_args.mcp_token();
-    let flags = launch_args.into_flags();
+    let mut flags = launch_args.into_flags();
+    let lead_model = crate::settings::load_settings().lead_model;
+    if lead_model != "default" {
+        flags.splice(1..1, ["--model".to_string(), lead_model.to_string()]);
+    }
     let Some(id) = run_claude_bg(flags, resolve_long_prompt(&prompt), target_dir.clone()).await else {
         if !readiness.ready {
             crate::live_rows::record_failed_launch_dir(&target_dir);
@@ -845,7 +850,10 @@ pub async fn launch_member(
     }
     let role_line = if role.is_empty() { String::new() } else { format!("역할: {role}\n\n") };
     let prompt = format!("{TEAM_MEMBER_BRIEFING}\n\n{role_line}{TEAM_MEMBER_STANDBY_NOTE}\n\n\"\"\"\n{instruction}\n\"\"\"");
-    let normalized_model = normalize_member_model(model.as_deref());
+    let mut normalized_model = normalize_member_model(model.as_deref());
+    if normalized_model == "default" {
+        normalized_model = crate::settings::load_settings().member_model;
+    }
     let mut flags = vec!["--bg".to_string()];
     if normalized_model != "default" {
         flags.push("--model".to_string());

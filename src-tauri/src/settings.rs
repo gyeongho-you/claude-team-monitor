@@ -16,16 +16,29 @@ pub struct AppSettings {
     pub stall_idle_threshold_min: f64,
     #[serde(rename = "stallCooldownMin")]
     pub stall_cooldown_min: f64,
+    /// 새 팀장·팀원을 띄울 때 쓸 모델. "default"면 --model을 안 붙인다(Claude 설정을 따름).
+    #[serde(rename = "leadModel")]
+    pub lead_model: &'static str,
+    #[serde(rename = "memberModel")]
+    pub member_model: &'static str,
+}
+
+fn normalize_model(model: Option<&str>) -> &'static str {
+    crate::session_model::MODEL_CHOICES.iter().copied().find(|m| Some(*m) == model).unwrap_or("default")
 }
 
 /// 파일에서 그대로 읽었을 수도, 렌더러가 보낸 partial 값일 수도 있는 raw 입력을 받는다 — main.ts의
 /// Partial<AppSettings>와 동일하게 두 필드 다 옵션이다.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PartialAppSettings {
     #[serde(rename = "stallIdleThresholdMin", default)]
     pub stall_idle_threshold_min: Option<f64>,
     #[serde(rename = "stallCooldownMin", default)]
     pub stall_cooldown_min: Option<f64>,
+    #[serde(rename = "leadModel", default)]
+    pub lead_model: Option<String>,
+    #[serde(rename = "memberModel", default)]
+    pub member_model: Option<String>,
 }
 
 /// clampMinutes(lib/appSettings.js)와 동일 — null/빈 값은 fallback, 그 외는 [min,max] 범위로
@@ -43,6 +56,8 @@ fn normalize(raw: PartialAppSettings) -> AppSettings {
     AppSettings {
         stall_idle_threshold_min: clamp_minutes(raw.stall_idle_threshold_min, STALL_IDLE_THRESHOLD_MS_DEFAULT as f64 / 60_000.0, 1.0, 24.0 * 60.0),
         stall_cooldown_min: clamp_minutes(raw.stall_cooldown_min, STALL_RECHECK_COOLDOWN_MS_DEFAULT as f64 / 60_000.0, 1.0, 24.0 * 60.0),
+        lead_model: normalize_model(raw.lead_model.as_deref()),
+        member_model: normalize_model(raw.member_model.as_deref()),
     }
 }
 
@@ -61,6 +76,8 @@ pub fn save_settings(partial: PartialAppSettings) -> AppSettings {
     let merged = PartialAppSettings {
         stall_idle_threshold_min: partial.stall_idle_threshold_min.or(Some(current.stall_idle_threshold_min)),
         stall_cooldown_min: partial.stall_cooldown_min.or(Some(current.stall_cooldown_min)),
+        lead_model: partial.lead_model.or_else(|| Some(current.lead_model.to_string())),
+        member_model: partial.member_model.or_else(|| Some(current.member_model.to_string())),
     };
     let next = normalize(merged);
     if let Err(e) = crate::json_file::write_json_file_atomic(&settings_path(), &next) {
@@ -109,10 +126,11 @@ mod tests {
         // 실제 프로덕션 settings.json을 건드리지 않기 위해, 이 테스트는 정규화 로직만 검증하고
         // 파일 쓰기는 하지 않는다 — merge 자체는 load_settings()+normalize로 순수하게 확인 가능하다.
         let current = load_settings();
-        let merged = PartialAppSettings { stall_idle_threshold_min: Some(15.0), stall_cooldown_min: None };
+        let merged = PartialAppSettings { stall_idle_threshold_min: Some(15.0), ..Default::default() };
         let next = normalize(PartialAppSettings {
             stall_idle_threshold_min: merged.stall_idle_threshold_min.or(Some(current.stall_idle_threshold_min)),
             stall_cooldown_min: merged.stall_cooldown_min.or(Some(current.stall_cooldown_min)),
+            ..Default::default()
         });
         assert_eq!(next.stall_idle_threshold_min, 15.0);
         assert_eq!(next.stall_cooldown_min, current.stall_cooldown_min, "안 보낸 필드는 기존 값이 유지돼야 한다");

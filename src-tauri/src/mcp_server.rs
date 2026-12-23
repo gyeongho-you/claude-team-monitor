@@ -17,6 +17,7 @@
 use crate::agents_json::AgentEntry;
 use crate::json_file::write_json_file_atomic;
 use crate::lead_lifecycle::{SECRET_MODE_CLI_ARGS, TEAM_MEMBER_BRIEFING};
+use crate::member_templates::MemberTemplate;
 use crate::paths::is_safe_id;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -41,6 +42,12 @@ pub trait Backend {
     fn parent_pid(&self) -> Option<i64>;
     fn leads_path(&self) -> PathBuf;
     fn members_dir(&self) -> PathBuf;
+    fn member_templates(&self) -> Vec<MemberTemplate> {
+        Vec::new()
+    }
+    fn default_member_model(&self) -> &'static str {
+        "default"
+    }
     /// `claude --bg …`를 실행해 백그라운드 세션의 짧은 id를 돌려준다(실패하면 None)
     fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Option<String>;
     /// 그 디렉토리가 claude 최초 실행 승인이 안 돼 있으면 이유를 돌려준다(준비됐으면 None)
@@ -72,7 +79,7 @@ fn tool_definitions() -> Value {
                     "instruction": {"type": "string", "description": "이 팀원에게 줄 구체적인 작업 지시."},
                     "label": {"type": "string", "description": "이 팀원을 구분할, 사람이 읽을 수 있는 이름."},
                     "role": {"type": "string", "description": "선택: 이 팀원의 역할(예: reviewer, implementer). 화면 표시 및 팀원 자신에게도 전달된다."},
-                    "model": {"type": "string", "enum": MEMBER_MODELS, "description": "선택: 이 팀원에 쓸 모델. 생략하면 기본값."}
+                    "model": {"type": "string", "enum": MEMBER_MODELS, "description": "선택: 이 팀원에 쓸 모델. 보통은 생략한다 — 사용자가 앱에 설정한 역할별·팀원 기본 모델이 적용된다."}
                 },
                 "required": ["targetDir", "instruction", "label"],
                 "additionalProperties": false,
@@ -183,6 +190,24 @@ const AGENT_NOT_FOUND_FOR_SPAWN: &str = "이 MCP 서버를 실행 중인 claude 
 // 도구 구현
 // ---------------------------------------------------------------------------------------------
 
+/// 이 팀원에 해당하는 역할 템플릿의 모델. 이름(label)이 같은 것 → 같은 역할이면서 그 디렉토리 전용 → 같은 역할의 공용 순.
+fn template_model(templates: &[MemberTemplate], lead_dir: &str, target: &Path, role: Option<&str>, label: &str, cwd: &str) -> Option<&'static str> {
+    let in_dir = |d: &str| same_dir(&resolve_path(d, cwd), target);
+    let usable: Vec<(&MemberTemplate, &'static str)> = templates
+        .iter()
+        .filter(|t| t.scope.is_empty() || t.scope == "shared" || same_dir(&resolve_path(&t.scope, cwd), &resolve_path(lead_dir, cwd)))
+        .filter(|t| t.path.as_deref().map_or(true, |p| in_dir(p)))
+        .filter_map(|t| MEMBER_MODELS.iter().copied().find(|m| Some(*m) == t.model.as_deref() && *m != "default").map(|m| (t, m)))
+        .collect();
+    let same_role = |t: &MemberTemplate| role == Some(t.role.as_str());
+    usable
+        .iter()
+        .find(|(t, _)| t.name == label)
+        .or_else(|| usable.iter().find(|(t, _)| same_role(t) && t.path.is_some()))
+        .or_else(|| usable.iter().find(|(t, _)| same_role(t)))
+        .map(|(_, m)| *m)
+}
+
 fn spawn_team_member(be: &dyn Backend, args: &Value) -> Value {
     let get = |k: &str| args.get(k).and_then(Value::as_str);
     let (Some(target_dir), Some(instruction), Some(label)) = (get("targetDir"), get("instruction"), get("label")) else {
@@ -227,7 +252,12 @@ fn spawn_team_member(be: &dyn Backend, args: &Value) -> Value {
     // 앱 UI의 2단계 흐름(launch_member)에서만 쓰는 TEAM_MEMBER_STANDBY_NOTE는 붙이지 않는다.
     let role_line = role.map(|r| format!("역할: {r}\n\n")).unwrap_or_default();
     let prompt = format!("{TEAM_MEMBER_BRIEFING}\n\n{role_line}\"\"\"\n{instruction}\n\"\"\"");
-    let normalized_model = MEMBER_MODELS.iter().copied().find(|m| Some(*m) == model).unwrap_or("default");
+    // 모델: 팀장이 직접 지정한 값 → 역할 템플릿의 모델 → 앱의 팀원 기본 → (default면 --model 없이 Claude 설정)
+    let explicit = MEMBER_MODELS.iter().copied().find(|m| Some(*m) == model && *m != "default");
+    let lead_dir = lead.get("targetDir").and_then(Value::as_str).unwrap_or("");
+    let normalized_model = explicit
+        .or_else(|| template_model(&be.member_templates(), lead_dir, &resolved, role, label, &cwd))
+        .unwrap_or_else(|| MEMBER_MODELS.iter().copied().find(|m| *m == be.default_member_model()).unwrap_or("default"));
 
     let resolved_str = resolved.to_string_lossy().to_string();
     let not_ready = be.dir_not_ready_reason(&resolved_str);
@@ -441,6 +471,12 @@ pub fn handle_message(be: &dyn Backend, msg: &Value) -> Option<Value> {
 struct RealBackend;
 
 impl Backend for RealBackend {
+    fn member_templates(&self) -> Vec<MemberTemplate> {
+        crate::member_templates::load_member_templates()
+    }
+    fn default_member_model(&self) -> &'static str {
+        crate::settings::load_settings().member_model
+    }
     fn agents(&self) -> Result<Vec<AgentEntry>, String> {
         let v = crate::agents_json::get_agents_json()?;
         serde_json::from_value::<Vec<AgentEntry>>(v).map_err(|e| format!("JSON 파싱 실패: {e}"))
@@ -487,6 +523,12 @@ pub fn handle_message_for_session(session_id: &str, msg: &Value) -> Option<Value
         }
         fn leads_path(&self) -> PathBuf {
             RealBackend.leads_path()
+        }
+        fn member_templates(&self) -> Vec<MemberTemplate> {
+            RealBackend.member_templates()
+        }
+        fn default_member_model(&self) -> &'static str {
+            RealBackend.default_member_model()
         }
         fn members_dir(&self) -> PathBuf {
             RealBackend.members_dir()
@@ -885,5 +927,19 @@ mod tests {
     fn the_real_backend_knows_its_parent_process() {
         let pid = parent_pid().expect("부모 pid를 알아야 한다");
         assert!(pid > 0 && pid != std::process::id() as i64, "부모 pid는 자기 자신이 아니다: {pid}");
+    }
+
+    #[test]
+    fn template_model_prefers_name_then_directory_role_then_shared_role() {
+        let t = |name: &str, role: &str, path: Option<&str>, model: &str| MemberTemplate {
+            id: name.into(), scope: "shared".into(), path: path.map(Into::into), name: name.into(), role: role.into(),
+            instruction: String::new(), approved: false, model: Some(model.into()),
+        };
+        let list = [t("공용 리뷰어", "reviewer", None, "haiku"), t("fo 리뷰어", "reviewer", Some("C:/w/fo"), "opus"), t("화면", "tester", None, "default")];
+        let pick = |dir: &str, role: &str, label: &str| template_model(&list, "C:/w", &resolve_path(dir, "C:/w"), Some(role), label, "C:/w");
+        assert_eq!(pick("C:/w/fo", "reviewer", "x"), Some("opus"));
+        assert_eq!(pick("C:/w/bo", "reviewer", "x"), Some("haiku"));
+        assert_eq!(pick("C:/w/fo", "reviewer", "공용 리뷰어"), Some("haiku"));
+        assert_eq!(pick("C:/w/fo", "tester", "화면"), None, "default 템플릿은 앱 기본에 맡긴다");
     }
 }

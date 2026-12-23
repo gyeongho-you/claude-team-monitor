@@ -293,6 +293,7 @@
     <section id="app-settings-tab" class="tab-page">
       <nav id="settings-nav" class="settings-nav">
         <button data-settings-section="stall">정체 감시</button>
+        <button data-settings-section="model">모델</button>
         <button data-settings-section="skills">스킬</button>
         <button data-settings-section="panel">오른쪽 패널</button>
         <button data-settings-section="about">앱 정보 · 업데이트</button>
@@ -308,6 +309,18 @@
           <span><input type="number" id="stall-cooldown-input" min="1" max="1440" step="1" /> 분</span>
         </label>
         <div id="app-settings-status"></div>
+      </div>
+
+      <div class="settings-card" data-section="model">
+        <h2>기본 모델</h2>
+        <p class="form-hint">새로 띄우는 팀장·팀원에게 적용합니다(이미 떠 있는 세션은 그대로). "Claude 설정 따름"은 이 PC의 Claude Code 기본 모델을 씁니다. 여기서 Sonnet 등을 고르면 Claude 설정의 1M 컨텍스트 지정은 적용되지 않습니다. 역할별로 다르게 하려면 팀원 템플릿에서 모델을 고르세요 — 팀원 기본보다 먼저 적용됩니다.</p>
+        <label class="settings-field">팀장 기본 모델
+          <span><select id="lead-model-select"><option value="default">Claude 설정 따름</option><option value="haiku">Haiku</option><option value="sonnet">Sonnet</option><option value="opus">Opus</option><option value="fable">Fable</option></select></span>
+        </label>
+        <label class="settings-field">팀원 기본 모델
+          <span><select id="member-model-select"><option value="default">Claude 설정 따름</option><option value="haiku">Haiku</option><option value="sonnet">Sonnet</option><option value="opus">Opus</option><option value="fable">Fable</option></select></span>
+        </label>
+        <div id="model-settings-status"></div>
       </div>
 
       <div class="settings-card" id="skills-card" data-section="skills">

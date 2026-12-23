@@ -268,6 +268,14 @@
     {
       "expr": "chatAnswerHtml(t.answer)",
       "basis": "표가 아닌 부분은 전부 escapeHtml을 거치고, 표 덩어리는 앱의 마크다운 변환기(renderMarkdown)가 칸 글자를 이스케이프해 만든다 — 날것 그대로 끼워 넣는 글자가 없다. 표가 없으면 escapeHtml(t.answer)와 똑같다."
+    },
+    {
+      "expr": "stamp(it.created)",
+      "basis": "보고서 목록의 마크다운 조립. new Date()로 해석한 날짜를 숫자로만 다시 쓴 값이라(해석 실패 시 빈 글자) 외부 글자가 섞일 수 없다."
+    },
+    {
+      "expr": "updated",
+      "basis": "stamp(it.ts)의 결과 — 위와 같이 숫자로만 된 날짜 또는 빈 글자."
     }
   ]
 }
