@@ -133,11 +133,11 @@ async function main() {
   });
 
   console.log('\n도움말');
-  await check('도움말 탭 12개가 있고 탭마다 해당 항목 하나만 보인다', async () => {
+  await check('도움말 탭 13개가 있고 탭마다 해당 항목 하나만 보인다', async () => {
     await app.eval("document.getElementById('help-btn').click(); 1");
     await sleep(300);
     const keys = JSON.parse(await app.eval("JSON.stringify([...document.querySelectorAll('#help-tabs [data-help-tab]')].map(b => b.dataset.helpTab))"));
-    ok(keys.length === 12, `탭 수 ${keys.length}`);
+    ok(keys.length === 13, `탭 수 ${keys.length}`);
     for (const k of keys) {
       await app.eval(`document.querySelector('#help-tabs [data-help-tab="${k}"]').click(); 1`);
       const shown = JSON.parse(await app.eval("JSON.stringify([...document.querySelectorAll('.help-section')].filter(s => getComputedStyle(s).display !== 'none').map(s => s.dataset.help))"));
