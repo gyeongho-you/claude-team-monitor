@@ -6,7 +6,7 @@ A Windows desktop app (Tauri v2) that monitors and manages headless Claude Code 
 
 - A Claude Code **skill** (`resources/skills/team-lead/SKILL.md`) that tells a lead session how to split work across repos.
 - An **MCP server** (the app's own exe run as `<exe> --mcp-server`) exposing `spawn_team_member`, `register_as_lead`, `list_leads`. No Node.js needed.
-- The **desktop app**: one screen for all leads/members, approval requests as buttons, conversation history, an optional side panel (reports, git status, user scripts).
+- The **desktop app**: one screen for all leads/members, approval requests as buttons, conversation history, Claude usage limits (5-hour and weekly) with optional warnings and auto-pause, an optional side panel (reports, git status, user scripts).
 
 The skill and MCP server work without the app.
 

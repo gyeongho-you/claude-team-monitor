@@ -2,6 +2,11 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 `package.json`/`Cargo.toml`/`tauri.conf.json`의 숫자와 같습니다.
 
+## [Unreleased]
+
+### 바뀐 점
+- **도움말**: "사용 한도" 항목을 새로 넣고, 이름표로 다른 팀장에게 전달하는 방법과 앱 설정의 모델·사용 한도 설명을 더했다. README와 보안 문서에도 사용 한도 기능과 저장하는 값을 적었다.
+
 ## [0.2.11] — 2026-12-24
 
 ### 추가
