@@ -2,7 +2,7 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 `package.json`/`Cargo.toml`/`tauri.conf.json`의 숫자와 같습니다.
 
-## [Unreleased]
+## [0.2.11] — 2026-12-24
 
 ### 추가
 - **사용 한도 표시와 일시정지**: 화면 위쪽에 Claude 5시간 한도와 주간 한도의 사용률, 초기화 시각을 보여 준다. 앱 설정 → 사용 한도에서 한도마다 경고와 일시정지를 켤 수 있다(처음에는 모두 꺼짐).
