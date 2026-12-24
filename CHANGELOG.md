@@ -2,7 +2,7 @@
 
 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를 따르고, 버전은 `package.json`/`Cargo.toml`/`tauri.conf.json`의 숫자와 같습니다.
 
-## [Unreleased]
+## [0.2.13] — 2026-12-24
 
 ### 고친 점
 - **대화창 스크롤**: 위쪽을 읽는 동안 답이 이어지거나 새 메시지가 오면 읽던 자리를 잃고 튀던 문제. 바뀐 대화만 고쳐 그린다.
