@@ -52,7 +52,22 @@ function prependOlderPage(shown, older) {
   return { entries: older.entries.concat(shown.entries), start: older.start };
 }
 
-const chatViewExports = { isStaleChatResult, keepsPreviousView, previousSessionLabel, prependOlderPage };
+/**
+ * 앞뒤에서 그대로인 조각이 몇 개씩인지. 그 사이만 고치면 된다.
+ * @param {string[]} before
+ * @param {string[]} after
+ * @returns {{keepStart: number, keepEnd: number}}
+ */
+function unchangedEnds(before, after) {
+  const max = Math.min(before.length, after.length);
+  let keepStart = 0;
+  while (keepStart < max && before[keepStart] === after[keepStart]) keepStart++;
+  let keepEnd = 0;
+  while (keepEnd < max - keepStart && before[before.length - 1 - keepEnd] === after[after.length - 1 - keepEnd]) keepEnd++;
+  return { keepStart, keepEnd };
+}
+
+const chatViewExports = { isStaleChatResult, keepsPreviousView, previousSessionLabel, prependOlderPage, unchangedEnds };
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = chatViewExports;
 } else {

@@ -19,9 +19,11 @@ const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/cs
 // 화면 안에서 실행된다: 130턴짜리 이전 대화가 있는 팀장 하나. 답 길이를 들쭉날쭉하게 해서 추정 높이와 실제 높이가 다르게 한다.
 function fakeBackend() {
   const turns = Array.from({ length: 130 }, (_, i) => ({ time: '', prompt: `질문 ${i + 1}번`, answer: Array.from({ length: 1 + (i * 7) % 40 }, (_, k) => `답 ${i + 1}의 ${k + 1}째 줄`).join('\n') }));
+  window.live = turns.slice(0, 60).map(t => ({ ...t }));
   const row = { id: 'lead-old', internalId: 'int-1', sessionId: 's-now', isLead: true, label: '시험', projectName: 'p', cwd: 'C:/p', kind: 'background', status: 'idle', startedAt: 1, offline: false, previousSessionCount: 1 };
   const known = {
     onAgentsUpdate: cb => { window.pushRows = () => cb({ rows: [{ ...row }], requests: [], stallAlerts: [], unapprovedDirs: [] }); },
+    getLeadTranscript: async () => window.live.map(t => ({ ...t })),
     getPreviousSessions: async () => [{ sessionId: 's-old', secret: false, title: '옛 대화' }],
     getPreviousTranscript: async (_lead, _session, before) => { const end = before ?? turns.length; const start = Math.max(0, end - 50); return { entries: turns.slice(start, end), start, total: turns.length }; },
     restartLead: async () => ({ id: 'lead-new' }),
@@ -110,6 +112,30 @@ async function main() {
     await run('openChatFindBar()');
     check('찾기 바를 열면 보인다', await findBar() === 'flex');
     await run('closeChatFindBar()');
+
+    // 현재 대화: 답이 이어지거나 새 턴이 와도 읽던 자리에 있고, 맨 아래로 내리면 따라간다
+    const chat = `document.getElementById('chat-transcript')`;
+    const grow = async () => { await run(`window.live[window.live.length - 1].answer += '\\n이어지는 줄'.repeat(4); renderChat()`); await sleep(200); };
+    const gap = () => run(`Math.round(${chat}.scrollHeight - ${chat}.scrollTop - ${chat}.clientHeight)`);
+    for (const steps of [2, 8, 30]) {
+      await run(`${chat}.scrollTop = 1e9`); await sleep(300);
+      for (let i = 0; i < steps; i++) { await run(`${chat}.scrollTop -= 250`); await sleep(20); }
+      await sleep(200);
+      const before = await run('topTurn()');
+      for (let i = 0; i < 3; i++) await grow();
+      await run(`window.live.push({ time: '', prompt: '새 메시지', answer: '짧은 답' }); renderChat()`); await sleep(300);
+      const after = await run(`turnY(${before.turn})`);
+      check(`${before.turn}번 턴을 읽는 중에 답이 이어지고 새 턴이 와도 그 자리에 있다`, Math.abs(after - before.y) <= 2, JSON.stringify({ before, after }));
+      await run('window.live.pop(); renderChat()'); await sleep(200);
+    }
+    await run(`${chat}.scrollTop = 0`); await sleep(300);
+    await run(`${chat}.scrollTop = 1e9`); await sleep(300);
+    const gaps = [await gap()];
+    for (let i = 0; i < 3; i++) { await grow(); gaps.push(await gap()); }
+    check('맨 위에서 한 번에 맨 아래로 내려도 새 내용을 따라간다', gaps.every(g => g < 2), gaps.join(', '));
+
+    const up = await run(`(async () => { renderChat(); scrollChatToBottom(); await new Promise(r => setTimeout(r, 30)); ${chat}.scrollTop -= 300; await new Promise(r => setTimeout(r, 400)); return ${chat}.scrollHeight - ${chat}.scrollTop - ${chat}.clientHeight; })()`);
+    check('맨 아래로 맞추는 도중 위로 올리면 끌어내리지 않는다', up > 200, `바닥과의 거리 ${Math.round(up)}`);
 
     await run(`document.getElementById('chat-view-previous-btn').click()`); await sleep(800);
     for (const expected of [81, 31]) {

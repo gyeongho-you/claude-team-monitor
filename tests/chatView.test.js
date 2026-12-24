@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { isStaleChatResult, keepsPreviousView, previousSessionLabel, prependOlderPage } = require('../renderer/lib/chatView');
+const { isStaleChatResult, keepsPreviousView, previousSessionLabel, prependOlderPage, unchangedEnds } = require('../renderer/lib/chatView');
 
 test('늦게 온 현재 대화 응답은 다른 팀장이나 이전 대화 화면을 덮지 않는다', () => {
   const fresh = { seq: 3, currentSeq: 3, leadId: 'a', selectedLeadId: 'a', viewingPrevious: false };
@@ -31,4 +31,13 @@ test('앞 쪽은 빈틈 없이 이어질 때만 붙는다', () => {
   const shown = { entries: ['c', 'd'], start: 2 };
   assert.deepEqual(prependOlderPage(shown, { entries: ['a', 'b'], start: 0 }), { entries: ['a', 'b', 'c', 'd'], start: 0 });
   assert.equal(prependOlderPage({ entries: ['a', 'b', 'c', 'd'], start: 0 }, { entries: ['a', 'b'], start: 0 }), null, '두 번 눌러 겹친 응답');
+});
+
+test('바뀐 조각만 골라낸다', () => {
+  assert.deepEqual(unchangedEnds(['a', 'b', 'c'], ['a', 'b', 'c']), { keepStart: 3, keepEnd: 0 });
+  assert.deepEqual(unchangedEnds(['a', 'b', '작업 중'], ['a', 'b+', '작업 중']), { keepStart: 1, keepEnd: 1 }, '답이 이어지는 턴');
+  assert.deepEqual(unchangedEnds(['a', '작업 중'], ['a', 'b', '작업 중']), { keepStart: 1, keepEnd: 1 }, '새 턴');
+  assert.deepEqual(unchangedEnds(['더 보기', 'c'], ['a', 'b', 'c']), { keepStart: 0, keepEnd: 1 }, '앞에 붙은 이전 내용');
+  assert.deepEqual(unchangedEnds(['x', 'x'], ['x']), { keepStart: 1, keepEnd: 0 }, '같은 조각을 두 번 세지 않는다');
+  assert.deepEqual(unchangedEnds([], ['a']), { keepStart: 0, keepEnd: 0 });
 });

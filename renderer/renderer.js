@@ -4368,15 +4368,40 @@ function chatAnswerHtml(text) {
   chatAnswerCache.set(src, html);
   return html;
 }
-// 대화창에 마지막으로 써 넣은 HTML. 3초 폴링마다 내용이 같아도 통째로 다시 그리면, 긴 대화(수백 턴)에서는 한 번에 1~2초씩
-// 화면이 멈춰 입력이 안 먹는다 — 같으면 DOM을 건드리지 않는다. 대화창의 내용을 바꿀 때는 항상 이 함수를 거쳐야 한다.
-let chatRenderedHtml = '';
-function setChatHtml(html) {
-  if (html === chatRenderedHtml) return false;
-  chatRenderedHtml = html;
-  chatTranscriptEl.innerHTML = html;
+// 대화창에 지금 그려져 있는 조각들. 3초 폴링마다 통째로 다시 그리면 긴 대화(수백 턴)에서 1~2초씩 멈춰 입력이 안 먹고, 화면 밖 턴의 높이가
+// 추정치로 돌아가(style.css의 content-visibility) 읽던 자리가 튄다 — 바뀐 조각만 고친다. 대화창의 내용을 바꿀 때는 항상 이 함수들을 거쳐야 한다.
+let chatParts = []; // { html, nodes }
+
+/** 조각들을 순서대로 보이게 한다. 바뀐 것이 있으면 true. */
+function setChatParts(htmls) {
+  const next = htmls.filter(h => h.trim());
+  const { keepStart, keepEnd } = unchangedEnds(chatParts.map(p => p.html), next);
+  const gone = chatParts.slice(keepStart, chatParts.length - keepEnd);
+  const added = next.slice(keepStart, next.length - keepEnd);
+  if (!gone.length && !added.length) return false;
+  const after = chatParts.slice(chatParts.length - keepEnd);
+  const before = after.length ? after[0].nodes[0] : null;
+  const fresh = added.map((html, i) => {
+    const holder = document.createElement('template');
+    holder.innerHTML = html.trim();
+    const nodes = [...holder.content.childNodes];
+    const old = gone[i];
+    // 답이 이어지는 턴은 요소를 그대로 두고 안쪽만 바꾼다 — 새 요소로 바꾸면 잠깐 추정 높이가 되어 스크롤이 위로 밀린다.
+    if (old && isChatTurn(old.nodes) && isChatTurn(nodes)) {
+      old.nodes[0].replaceChildren(...nodes[0].childNodes);
+      gone[i] = null;
+      return { html, nodes: old.nodes };
+    }
+    return { html, nodes };
+  });
+  gone.forEach(p => { if (p) p.nodes.forEach(n => n.remove()); });
+  fresh.forEach(p => p.nodes.forEach(n => { if (!n.isConnected) chatTranscriptEl.insertBefore(n, before); }));
+  chatParts = [...chatParts.slice(0, keepStart), ...fresh, ...after];
   return true;
 }
+
+const isChatTurn = nodes => nodes.length === 1 && nodes[0].className === 'chat-turn';
+const setChatHtml = html => setChatParts([html]);
 
 // ---------------- 이전 대화 보기(읽기 전용) ----------------
 // null이면 현재 대화를 보는 중이다. 보는 동안에는 입력을 막고 3초 갱신이 화면을 건드리지 않는다(renderChat이 바로 돌아간다).
@@ -4506,7 +4531,7 @@ function renderPreviousChat() {
   if (!view) return;
   const older = view.start > 0 ? `<div class="chat-load-older"><button data-load-older>이전 내용 더 보기 (${escapeHtml(String(view.start))}개 남음)</button></div>` : '';
   const message = view.message ? `<p class="empty-hint">${escapeHtml(view.message)}</p>` : '';
-  const redrawn = setChatHtml(older + message + view.entries.map(chatTurnHtml).join(''));
+  const redrawn = setChatParts([older, message, ...view.entries.map(chatTurnHtml)]);
   if (redrawn && chatFindState.query) refreshChatFindMarks();
 }
 
@@ -4640,29 +4665,49 @@ async function renderChat() {
 
   // 3초마다 도는 폴링 갱신마다 무조건 맨 아래로 스크롤하면, 옛날 대화를 읽으려고 위로 스크롤해둔 걸
   // 계속 끌어내린다 — 이미 맨 아래 근처에 있을 때만("계속 따라가기") 다시 맨 아래로 붙인다.
-  const wasNearBottom = chatTranscriptEl.scrollHeight - chatTranscriptEl.scrollTop - chatTranscriptEl.clientHeight < 40;
+  const follow = chatFollowing || isChatNearBottom();
 
-  let html;
+  let turns;
   if (!transcript || transcript.length === 0) {
-    html = '<p style="color:#777">아직 대화 기록이 없습니다 (첫 응답을 기다리는 중일 수 있습니다).</p>' + queuedTurnHtml + busyBanner + pendingChoiceHtml;
+    turns = ['<p style="color:#777">아직 대화 기록이 없습니다 (첫 응답을 기다리는 중일 수 있습니다).</p>'];
   } else {
-    html = transcript.map(chatTurnHtml).join('') + queuedTurnHtml + busyBanner + pendingChoiceHtml;
+    turns = transcript.map(chatTurnHtml);
   }
-  const redrawn = setChatHtml(html);
+  const redrawn = setChatParts([...turns, queuedTurnHtml, busyBanner, pendingChoiceHtml]);
   chatRenderedLeadId = leadId;
-  if (redrawn && wasNearBottom) scrollChatToBottom();
-  // innerHTML을 방금 통째로 다시 그려서 이전 하이라이트(<mark>)가 다 사라졌다 — 찾기가 활성 상태면
+  if (redrawn && follow) scrollChatToBottom();
+  // 방금 다시 그린 턴에서는 이전 하이라이트(<mark>)가 사라졌다 — 찾기가 활성 상태면
   // 같은 검색어로 다시 표시해준다(스크롤은 옮기지 않음, refreshChatFindMarks 주석 참고).
   if (redrawn && chatFindState.query) refreshChatFindMarks();
   updateBusyUI();
 }
 
-// 화면 밖 대화는 높이를 추정치로 잡아 두므로(style.css의 content-visibility), 맨 아래로 내린 뒤 실제 높이가 계산되면 한 번 더 맞춘다.
+// 화면 밖 대화는 높이를 추정치로 잡아 두므로(style.css의 content-visibility), 맨 아래로 내린 뒤 실제 높이가 계산되는 동안 몇 프레임 더 맞춘다.
+// 그 사이 사용자가 위로 올리면 그만둔다.
+const SETTLE_BOTTOM_FRAMES = 12;
 function scrollChatToBottom() {
-  const toBottom = () => { chatTranscriptEl.scrollTop = chatTranscriptEl.scrollHeight; };
+  chatFollowing = true;
+  let frames = SETTLE_BOTTOM_FRAMES;
+  const toBottom = () => {
+    if (!chatFollowing) return;
+    chatTranscriptEl.scrollTop = chatTranscriptEl.scrollHeight;
+    if (frames-- > 0) requestAnimationFrame(toBottom);
+  };
   toBottom();
-  requestAnimationFrame(() => { toBottom(); requestAnimationFrame(toBottom); });
 }
+
+const isChatNearBottom = () => chatTranscriptEl.scrollHeight - chatTranscriptEl.scrollTop - chatTranscriptEl.clientHeight < 40;
+// 맨 아래에 닿았으면 위로 올리기 전까지 새 내용을 따라간다. 멀리서 한 번에 내려오면 화면에 들어온 턴이 실제 높이로 늘어나 바닥이 다시 멀어지므로,
+// 그 순간의 거리만 보면 맨 아래로 내렸는데도 따라가지 않는다.
+let chatFollowing = true;
+let chatLastScrollTop = 0;
+chatTranscriptEl.addEventListener('scroll', () => {
+  const top = chatTranscriptEl.scrollTop;
+  if (isChatNearBottom()) {
+    if (!chatFollowing) { chatFollowing = true; scrollChatToBottom(); }
+  } else if (top < chatLastScrollTop) chatFollowing = false;
+  chatLastScrollTop = top;
+}, { passive: true });
 
 // #chat-transcript 안에서 마우스로 뭔가를 하는 동안(텍스트를 드래그로 선택하거나, CSS
 // resize:vertical 모서리를 드래그해 높이를 조절하거나) renderChat()의 3초 폴링이 innerHTML을
