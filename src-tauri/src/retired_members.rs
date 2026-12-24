@@ -51,6 +51,15 @@ pub(crate) fn archive_member_file(members_dir: &Path, member_id: &str) -> bool {
     true
 }
 
+/// 보관 폴더에 있는 팀원 등록(읽기만 한다).
+pub(crate) fn find_retired(members_dir: &Path, member_id: &str) -> Option<MemberRecord> {
+    if !is_safe_id(member_id) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(retired_dir_for(members_dir).join(format!("{member_id}.json"))).ok()?;
+    serde_json::from_str::<MemberRecord>(&raw).ok().filter(|m| m.member_id == member_id)
+}
+
 fn purge_old_retired(retired: &Path) {
     let Ok(entries) = std::fs::read_dir(retired) else { return };
     let now = SystemTime::now();

@@ -416,7 +416,7 @@ fn run_bg_process(program: &str, flags: &[String], prompt: &str, cwd: &str, time
     };
     let stdout = Drain::start(child.stdout.take().expect("stdout piped"), STDOUT_KEEP_BYTES);
     let stderr = Drain::start(child.stderr.take().expect("stderr piped"), STDERR_KEEP_BYTES);
-    let private = [prompt, flag_value(flags, "--mcp-config").unwrap_or("")];
+    let private = [prompt, flag_value(flags, "--mcp-config").unwrap_or(""), flag_value(flags, "--settings").unwrap_or("")];
 
     match child.wait_timeout(timeout) {
         Ok(Some(status)) => {
@@ -452,7 +452,16 @@ fn run_bg_process(program: &str, flags: &[String], prompt: &str, cwd: &str, time
     }
 }
 
+/// 새로 띄우는 세션에만 사용 한도 수집기를 붙인다. 이어하기는 저장된 옵션으로 깨어나므로 손대지 않는다(옵션을 더하면 복사본이 생긴다).
+fn launch_flags(purpose: &BgPurpose, flags: &[String], cwd: &str) -> Vec<String> {
+    match purpose {
+        BgPurpose::Fresh | BgPurpose::Fork => crate::usage_collector::with_collector(flags.to_vec(), cwd),
+        BgPurpose::Resume { .. } => flags.to_vec(),
+    }
+}
+
 pub(crate) fn run_claude_bg_blocking(purpose: &BgPurpose, flags: &[String], prompt: &str, cwd: &str) -> Result<String, BgFailure> {
+    let flags = &launch_flags(purpose, flags, cwd);
     let exit = run_bg_process("claude", flags, prompt, cwd, Duration::from_millis(RUN_CLAUDE_TIMEOUT_MS as u64));
     let ports = SettlePorts {
         agents: &crate::agents_json::fetch_agents_result,
@@ -593,6 +602,8 @@ struct ResumePorts {
     cleanup_fork: Arc<dyn Fn(String) + Send + Sync>,
     // resumeSpawnWithRetry의 첫 시도 성공 시 백그라운드 치유를 예약하는 부분.
     schedule_healing: Arc<dyn Fn(String, LeadRecord, String, String) + Send + Sync>,
+    /// 사용 한도로 일시정지 중인가 — 그동안은 죽은 세션을 다시 띄우지 않는다.
+    is_paused: fn() -> bool,
 }
 
 fn real_ports() -> ResumePorts {
@@ -609,6 +620,7 @@ fn real_ports() -> ResumePorts {
         schedule_healing: Arc::new(|internal_id, current, message, candidate_id| {
             schedule_background_resume_healing(internal_id, current, message, candidate_id);
         }),
+        is_paused: crate::usage_guard::is_paused,
     }
 }
 
@@ -658,6 +670,10 @@ async fn resume_retry_from_inner_with_ports(
     start_attempt: i64,
 ) -> Option<String> {
     for attempt in start_attempt..=MAX_RESUME_ATTEMPTS {
+        if (ports.is_paused)() {
+            log_critical(&format!("[resumeLead] 사용 한도로 일시정지 중이라 팀장 {internal_id}을(를) 다시 띄우지 않습니다."));
+            return None;
+        }
         {
             let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -777,6 +793,11 @@ async fn background_resume_healing_job(internal_id: String, current: LeadRecord,
         "[resumeLead] 팀장 {internal_id}({expected_id})가 백그라운드 확인(spawn 후 {RESUME_SETTLE_CHECK_MS}ms) 중 사라진 것을 발견했습니다 — 재시도로 복구를 시도합니다."
     ));
     let Some(healed_id) = resume_retry_from(&internal_id, &current, &message, 2).await else {
+        if crate::usage_guard::is_paused() {
+            // 보낸 것으로 알려진 메시지다. 잃지 않게 대기열에 두고, 풀리면 세션을 깨워 전달한다.
+            crate::notice_queue::queue_waking_notice(&internal_id, &message, crate::notice_queue::NoticeOrigin::User).await;
+            return;
+        }
         log_critical(&format!(
             "[resumeLead] 팀장 {internal_id} 백그라운드 복구가 남은 재시도를 모두 실패했습니다 — 이 팀장이 실제로 오프라인 상태일 수 있어 수동 확인이 필요합니다."
         ));
@@ -945,6 +966,10 @@ async fn has_no_live_process_with(id: &str, fetch: impl Fn() -> BoxFuture<Result
 /// resumeLead(main.ts)와 동일. 호출부(resume_lead_command)가 queue_lead_operation으로 감싸야
 /// 한다 — 이 함수 스스로는 직렬화를 강제하지 않는다(main.ts 원본과 같은 책임 분리).
 pub async fn resume_lead(internal_id: String, message: String) -> Option<String> {
+    if crate::usage_guard::is_paused() {
+        log_critical(&format!("[resumeLead] 사용 한도로 일시정지 중이라 팀장 {internal_id}을(를) 이어하지 않습니다."));
+        return None;
+    }
     let leads = load_leads();
     let mut current = leads.into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str()))?;
 
@@ -1047,6 +1072,22 @@ pub async fn resume_member_with_model(id: &str, model: &str, message: &str) -> R
     resumed.map(|_| ()).map_err(|_| "팀원 세션을 재개하지 못했습니다 — 세션이 멈춘 채일 수 있으니 팀장에게 확인하세요.".to_string())
 }
 
+/// 멈춘 팀원 세션을 같은 대화로 잇는다. 세션이 떠 있으면 먼저 멈춘다(그대로 이으면 복사본이 생긴다).
+pub async fn resume_member(id: &str, session_id: &str, cwd: &str, message: &str) -> Result<(), String> {
+    if session_id.is_empty() || cwd.is_empty() {
+        return Err("이 팀원의 세션 정보를 찾지 못했습니다.".to_string());
+    }
+    let agents = fetch_agents_typed_strict().await.map_err(|_| "세션 목록을 확인하지 못했습니다.".to_string())?;
+    if agents.iter().any(|a| a.id.as_deref() == Some(id) && !is_ghost_agent(a)) {
+        if !ensure_stopped(id.to_string()).await {
+            return Err("팀원 세션을 정지하지 못해(세션 포크 위험) 이어하지 않았습니다.".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+    }
+    let flags = vec!["--bg".to_string(), "--resume".to_string(), session_id.to_string()];
+    run_claude_bg(BgPurpose::Resume { expected_id: id.to_string() }, flags, resolve_long_prompt(message), cwd.to_string()).await.map(|_| ()).map_err(|f| f.describe())
+}
+
 /// send-to-lead 등 IPC 커맨드(서브청크 δ)가 resumeLead를 호출할 때 반드시 거쳐야 하는 진입점 —
 /// queue_lead_operation(internalId, ...)으로 감싸는 것 자체가 A~E군 방어의 전제다(concurrency.rs
 /// 참고). δ(send-to-lead 등 실제 알림 큐 IPC)는 아직 이관되지 않아 프런트엔드가 지금 이 커맨드를
@@ -1076,6 +1117,7 @@ pub async fn resume_lead_command(internal_id: String, message: String) -> Option
 
 #[tauri::command]
 pub async fn stop_background_session_command(short_id: String) -> Vec<crate::session_registry::BackgroundSessionRow> {
+    crate::usage_guard::forget(&short_id);
     stop_session(short_id).await;
     crate::session_registry::get_all_background_sessions()
 }
@@ -1175,6 +1217,16 @@ mod tests {
         assert_eq!(settle(BgPurpose::Fresh, marker("three"), BgExit::Unconfirmed(BgFailure::TimedOut), agents(), true, &jobs), (None, vec![]));
         assert_eq!(launch_marker(&["--mcp-config".to_string(), r#"{"mcpServers":{}}"#.to_string()]), None, "모든 실행이 같은 설정은 표식이 아니다");
         let _ = std::fs::remove_dir_all(&jobs);
+    }
+
+    #[test]
+    fn the_usage_collector_is_added_to_new_sessions_but_never_to_a_resume() {
+        let flags = vec!["--bg".to_string(), "--resume".to_string(), "uuid".to_string()];
+        let resume = BgPurpose::Resume { expected_id: "a".to_string() };
+        assert_eq!(launch_flags(&resume, &flags, "."), flags, "옵션을 더하면 복사본이 생긴다");
+        for purpose in [BgPurpose::Fresh, BgPurpose::Fork] {
+            assert!(flag_value(&launch_flags(&purpose, &flags, "."), "--settings").is_some());
+        }
     }
 
     #[test]
@@ -1328,6 +1380,7 @@ mod tests {
             agents_alive: Arc::new(|_id| Box::pin(async { Ok(true) })),
             cleanup_fork: Arc::new(|_id| panic!("정상 케이스에서는 cleanup_fork가 호출되면 안 된다")),
             schedule_healing: noop_healing(),
+            is_paused: || false,
         };
         let current = fake_lead("internal-1", "lead1", "session-1", "C:\\fake");
         let result = resume_spawn_with_retry_with_ports(&ports, "internal-1", &current, "hi").await;
@@ -1357,6 +1410,7 @@ mod tests {
             agents_alive: Arc::new(|_id| Box::pin(async { Ok(true) })),
             cleanup_fork: Arc::new(|_id| panic!("이 시나리오에서는 포크가 감지되면 안 된다")),
             schedule_healing: noop_healing(),
+            is_paused: || false,
         };
         let current = fake_lead("internal-2", "lead1", "session-2", "C:\\fake");
         let result = resume_spawn_with_retry_with_ports(&ports, "internal-2", &current, "hi").await;
@@ -1382,6 +1436,7 @@ mod tests {
             agents_alive: Arc::new(|_id| Box::pin(async { Ok(true) })),
             cleanup_fork: Arc::new(|_id| panic!("이 시나리오에서는 포크가 감지되면 안 된다")),
             schedule_healing: noop_healing(),
+            is_paused: || false,
         };
         let current = fake_lead("internal-3", "lead1", "session-3", "C:\\fake");
         let result = resume_spawn_with_retry_with_ports(&ports, "internal-3", &current, "hi").await;
@@ -1406,6 +1461,7 @@ mod tests {
                 *cleanup_called_with_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
             }),
             schedule_healing: Arc::new(|_, _, _, _| panic!("포크로 감지되면 resumeOnce가 None을 반환하므로 healing이 예약되면 안 된다")),
+            is_paused: || false,
         };
         let current = fake_lead("internal-4", "original-id", "session-4", "C:\\fake");
         let result = resume_once_with_ports(&ports, "internal-4", &current, "hi", 1).await;
@@ -1436,6 +1492,7 @@ mod tests {
             },
             cleanup_fork: Arc::new(|_id| {}),
             schedule_healing: noop_healing(),
+            is_paused: || false,
         };
         let current = fake_lead("internal-5", "lead1", "session-5", "C:\\fake");
         let result = resume_retry_from_with_ports(&ports, "internal-5", &current, "hi", 1).await;
@@ -1458,6 +1515,7 @@ mod tests {
             agents_alive: Arc::new(|_id| Box::pin(async { Ok(false) })), // 13초 뒤 확인하니 사라져 있음
             cleanup_fork: Arc::new(|_id| {}),
             schedule_healing: noop_healing(),
+            is_paused: || false,
         };
         crate::board_state::mark_emergency_stopped("estop-lead"); // 사용자가 그 사이에 긴급 중지를 눌렀다
         let current = fake_lead("internal-estop", "estop-lead", "session-estop", "C:\\fake");
@@ -1476,6 +1534,7 @@ mod tests {
             agents_alive: Arc::new(|_id| Box::pin(async { Err("agents --json 조회 실패".to_string()) })),
             cleanup_fork: Arc::new(|_id| {}),
             schedule_healing: noop_healing(),
+            is_paused: || false,
         };
         let current = fake_lead("internal-6", "lead1", "session-6", "C:\\fake");
         let result = resume_retry_from_with_ports(&ports, "internal-6", &current, "hi", 1).await;

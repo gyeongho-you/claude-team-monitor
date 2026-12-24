@@ -707,8 +707,9 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
             crate::notice_queue::notify_leads_of_finished_members(&live_rows_for_notify, &leads_for_notify).await;
         });
     }
+    // 조회에 실패했으면 배달하지 않는다 — 꺼진 팀장을 깨우는 알림(wake_offline)이 살아 있는 팀장을 꺼진 것으로 오해하면 안 된다.
     #[cfg(not(test))]
-    {
+    if agents_ok {
         let agents_for_deliver = agents.clone();
         let leads_for_deliver = leads.clone();
         tokio::spawn(async move {
@@ -718,12 +719,17 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
 
     // 오른쪽 패널의 AI 슬롯: 일을 마친 팀장의 기록이 바뀌었으면 가볍게 갱신한다(조건이 안 맞으면 바로 끝난다). 테스트 빌드에서는 실제 모델을 부르지 않게 뺀다.
     #[cfg(not(test))]
-    crate::side_panel::on_rows_tick(&live_rows);
+    if !crate::usage_guard::is_paused() {
+        crate::side_panel::on_rows_tick(&live_rows);
+    }
 
     // runStallWatchdog(main.ts)와 동일하게 fire-and-forget으로 건다 — Haiku 호출이 몇 초~몇십 초
     // 걸릴 수 있어서 이 함수(3초 폴링마다 불림)의 반환을 막으면 안 된다. 내부적으로 원자적
     // in-flight 플래그로 중복 실행만 막는다(stall_watchdog.rs 참고).
-    crate::stall_watchdog::spawn_stall_watchdog_if_idle(live_rows.clone(), leads.clone(), members.clone());
+    // 사용 한도로 일시정지 중이면 멈춘 것이 정상이다. 확인(Haiku)도 재촉도 하지 않는다.
+    if !crate::usage_guard::is_paused() {
+        crate::stall_watchdog::spawn_stall_watchdog_if_idle(live_rows.clone(), leads.clone(), members.clone());
+    }
 
     // hasCompletedFirstPoll 게이트 — 앱을 막 시작한 첫 폴링에는 "재기동 중일 수도 있다"고 봐줄
     // 근거가 없으므로 grace_ms=0을 줘서 이미 죽어있던 팀장이 바로 다음 폴링에 오프라인으로

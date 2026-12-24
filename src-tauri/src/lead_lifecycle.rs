@@ -365,6 +365,8 @@ type LaunchFn = dyn Fn(BgPurpose, Vec<String>, String, String) -> BoxFuture<Resu
 
 /// 새 팀장 세션을 띄우는 경로(재시작·새로 시작·가져오기)가 바깥에 하는 일 — 실제 claude와 실제 파일 없이 실패 처리를 시험할 수 있게 떼어 냈다(resume.rs의 ResumePorts와 같은 방식).
 struct LaunchPorts {
+    /// 사용 한도로 일시정지 중이면 그 이유
+    block_reason: fn() -> Option<String>,
     /// 지금 떠 있는 세션 목록. 조회 실패는 반드시 Err다(빈 목록으로 바꾸면 살아 있는 세션을 죽은 것으로 오해한다).
     fetch_agents: Box<dyn Fn() -> BoxFuture<Result<Vec<AgentEntry>, String>> + Send + Sync>,
     /// 멈췄거나 원래 돌고 있지 않으면 true
@@ -383,6 +385,7 @@ struct LaunchPorts {
 
 fn real_launch_ports() -> LaunchPorts {
     LaunchPorts {
+        block_reason: crate::usage_guard::block_reason,
         fetch_agents: Box::new(|| Box::pin(fetch_agents_typed_strict())),
         stop_session: Box::new(|id| Box::pin(ensure_stopped(id))),
         install_skill: Box::new(install_team_lead_skill),
@@ -439,10 +442,18 @@ fn stopped_note(leads_path: &std::path::Path, internal_id: &str, session_id: &st
 /// restartLead(main.ts)와 동일. 호출부(restart_lead_command)가 queue_lead_operation(internalId)로
 /// 감싸야 한다(resume_lead와 같은 이유).
 pub async fn restart_lead(internal_id: String, instruction: String) -> RestartLeadOutcome {
-    restart_lead_with(&real_launch_ports(), internal_id, instruction).await
+    let key = internal_id.clone();
+    let outcome = restart_lead_with(&real_launch_ports(), internal_id, instruction).await;
+    if matches!(outcome, RestartLeadOutcome::Success { .. }) {
+        crate::usage_guard::forget(&key); // 새 대화를 시작했으니 멈춘 옛 대화를 이어하지 않는다
+    }
+    outcome
 }
 
 async fn restart_lead_with(ports: &LaunchPorts, internal_id: String, instruction: String) -> RestartLeadOutcome {
+    if let Some(error) = (ports.block_reason)() {
+        return RestartLeadOutcome::Failure { error };
+    }
     let leads = load_leads_from(&ports.leads_path);
     let Some(current) = leads.into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str())) else {
         return RestartLeadOutcome::Failure {
@@ -615,6 +626,8 @@ pub async fn end_lead_work(internal_id: String) -> EndLeadWorkOutcome {
     let Some(lead) = leads.into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str())) else {
         return EndLeadWorkOutcome { success: false, member_failures: Vec::new() };
     };
+    crate::usage_guard::forget(&internal_id);
+    crate::notice_queue::keep_asleep(&internal_id).await;
     let members: Vec<MemberRecord> = load_members().into_iter().filter(|m| m.lead_id == lead.id).collect();
     let mut member_failures = Vec::new();
     for m in members {
@@ -625,6 +638,7 @@ pub async fn end_lead_work(internal_id: String) -> EndLeadWorkOutcome {
             Some(sid) => load_members().into_iter().find(|x| x.session_id.as_deref() == Some(sid.as_str())).unwrap_or(m),
             None => m,
         };
+        crate::usage_guard::forget(&current.member_id);
         let stopped = ensure_stopped(current.member_id.clone()).await;
         if !stopped {
             // 못 멈춘 팀원은 아직 살아 있다 — 등록 파일까지 지우면 화면에서 사라져 아무도 관리하지 못하는 채로 계속 돈다. 등록을 남겨 다시 정리할 수 있게 한다.
@@ -656,6 +670,8 @@ pub async fn end_lead_work(internal_id: String) -> EndLeadWorkOutcome {
 /// 이후 메시지를 보내면 다시 이어진다. endLeadWork의 마지막 단계와 같은 재시도·오프라인 표시 규칙을 쓴다.
 pub async fn emergency_stop_lead(internal_id: String) -> bool {
     let Some(lead) = load_leads().into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str())) else { return false };
+    crate::usage_guard::forget(&internal_id);
+    crate::notice_queue::keep_asleep(&internal_id).await;
     let stopped = ensure_stopped(lead.id.clone()).await;
     if stopped {
         board_state().lock().unwrap_or_else(|e| e.into_inner()).lead_first_miss_at.insert(lead.id.clone(), 0);
@@ -775,6 +791,9 @@ pub async fn launch_team_lead(target_dir: String, instruction: String, label: Op
 }
 
 async fn launch_team_lead_with(ports: &LaunchPorts, target_dir: String, instruction: String, label: Option<String>, secret: bool) -> LaunchTeamLeadOutcome {
+    if let Some(error) = (ports.block_reason)() {
+        return LaunchTeamLeadOutcome::Failure { error };
+    }
     let readiness = check_directory_claude_ready(&target_dir);
     if !readiness.ready {
         log_critical(&format!("[launchTeamLead] {} (경고만 하고 spawn은 계속 시도합니다)", claude_not_ready_message(&target_dir, readiness.reason.as_deref().unwrap_or(""))));
@@ -907,6 +926,9 @@ pub async fn fork_session_as_lead(session_id: String, cwd: String) -> Result<Opt
 }
 
 async fn fork_session_as_lead_with(ports: &LaunchPorts, session_id: String, cwd: String) -> Result<Option<String>, String> {
+    if let Some(reason) = (ports.block_reason)() {
+        return Err(reason);
+    }
     (ports.install_skill)();
     let leads = load_leads_from(&ports.leads_path);
     // 이 sessionId가 이미 이 앱이 추적 중인 레코드라면 새 레코드를 또 만들지 말고 resumeLead로
@@ -993,6 +1015,9 @@ pub async fn launch_member(
 ) -> Result<Option<String>, String> {
     if label.trim().is_empty() {
         return Err("이 팀원을 구분할 이름을 입력해주세요.".to_string());
+    }
+    if let Some(reason) = crate::usage_guard::block_reason() {
+        return Err(reason);
     }
     let role_line = if role.is_empty() { String::new() } else { format!("역할: {role}\n\n") };
     let prompt = format!("{TEAM_MEMBER_BRIEFING}\n\n{role_line}{TEAM_MEMBER_STANDBY_NOTE}\n\n\"\"\"\n{instruction}\n\"\"\"");
@@ -1465,6 +1490,7 @@ mod tests {
         let launches = Launches::default();
         let (stop_log, prompt_log, launch_log, root_for_launch) = (stopped.clone(), prompts.clone(), launches.clone(), root.clone());
         let ports = LaunchPorts {
+            block_reason: || None,
             fetch_agents: Box::new(move || {
                 let r = agents.clone();
                 Box::pin(async move { r })
@@ -1488,6 +1514,19 @@ mod tests {
             history_path: root.join("history.json"),
         };
         LaunchFixture { root, ports, stopped, prompts, launches }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_started_or_stopped_while_paused_for_usage_limits() {
+        let mut f = launch_fixture("paused", Ok(vec![]), |_| {});
+        f.save_lead();
+        f.ports.block_reason = || Some("일시정지 중".to_string());
+        let dir = f.root.join("work").to_string_lossy().to_string();
+        assert!(matches!(restart_lead_with(&f.ports, "internal-a".to_string(), "x".to_string()).await, RestartLeadOutcome::Failure { error } if error == "일시정지 중"));
+        assert!(matches!(launch_team_lead_with(&f.ports, dir.clone(), "x".to_string(), None, false).await, LaunchTeamLeadOutcome::Failure { error } if error == "일시정지 중"));
+        assert_eq!(fork_session_as_lead_with(&f.ports, "other".to_string(), dir).await, Err("일시정지 중".to_string()));
+        assert!(f.launches.lock().unwrap().is_empty() && f.stopped.lock().unwrap().is_empty());
+        assert_eq!(f.lead().id, "old-id");
     }
 
     impl LaunchFixture {

@@ -45,6 +45,9 @@ mod settings;
 mod stall_watchdog;
 mod oauth_tmp_cleanup;
 mod timing;
+pub mod usage_collector;
+mod usage_guard;
+mod usage_limits;
 mod update_check;
 mod transcript;
 
@@ -162,6 +165,12 @@ pub fn run() {
       lead_admin::update_lead_label_command,
       settings::get_settings_command,
       settings::update_settings_command,
+      usage_guard::get_usage_status_command,
+      usage_guard::save_usage_settings_command,
+      usage_guard::release_usage_pause_command,
+      usage_guard::resume_usage_sessions_command,
+      usage_guard::dismiss_usage_recovery_command,
+      usage_guard::dismiss_usage_warning_command,
       live_rows::refresh_board_command,
       native_dialog::pick_directory_command,
       native_dialog::pick_files_command,
@@ -176,6 +185,8 @@ pub fn run() {
       side_panel::pin_scripts_flag_at_startup();
       // ~/.claude에 쌓이는 claude OAuth 갱신 잠금의 오래된 임시 파일을 보수적으로 정리한다(oauth_tmp_cleanup.rs 참고).
       oauth_tmp_cleanup::spawn_background();
+      // 사용 한도 감시(usage_guard.rs 참고). 저장된 일시정지를 MCP 서버보다 먼저 되살린다.
+      usage_guard::start();
       // 팀원 생성 MCP를 127.0.0.1 고정 포트로도 제공한다(mcp_http.rs 참고) — 못 열면 stdio 방식 유지.
       mcp_http::start();
       if cfg!(debug_assertions) {

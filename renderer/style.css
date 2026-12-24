@@ -66,8 +66,15 @@ header h1 { font-size: 15px; margin: 0; }
 #theme-toggle-btn { background: transparent; border: 1px solid var(--border-2); font-size: 14px; padding: 3px 8px; }
 #last-updated { color: var(--text-faint); font-size: 11px; }
 
-/* 오른쪽 끝으로 밀어내는 auto-margin은 이 그룹(도움말/테마/버전/마지막 갱신) 중 맨 앞인 help-btn에 준다. */
-#help-btn { background: transparent; border: 1px solid var(--border-2); font-size: 14px; padding: 3px 8px; margin-left: auto; }
+/* 오른쪽 끝으로 밀어내는 auto-margin은 이 그룹(사용 한도/도움말/테마/버전/마지막 갱신) 중 맨 앞인 usage-meter에 준다. */
+#help-btn { background: transparent; border: 1px solid var(--border-2); font-size: 14px; padding: 3px 8px; }
+.usage-meter { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 12px; margin-left: auto; background: transparent; border: none; padding: 2px 4px; color: var(--text-soft); font-size: 11px; cursor: pointer; }
+.usage-meter:hover { background: transparent; color: var(--text-bright); }
+.usage-item { white-space: nowrap; }
+.usage-item b { font-weight: 600; }
+.usage-item.none, .usage-item.stale, .usage-item.reset { color: var(--text-faint); }
+.usage-item.near { color: var(--warning); }
+.usage-item.over { color: var(--danger); }
 #app-settings-status { font-size: 11px; color: var(--text-faint); min-height: 14px; }
 
 /* header의 아래쪽 padding(10px)만큼 탭이 header 경계선보다 위에 떠서, active 탭의
@@ -1135,3 +1142,38 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .empty-hint.first-run ol { margin: 4px 0 8px; padding-left: 22px; }
 .empty-hint.first-run li { margin: 3px 0; }
 .empty-hint.first-run span { font-size: 12px; color: var(--text-muted); }
+
+/* 사용 한도: 표시줄과 설정 */
+#usage-banner:empty { display: none; }
+.usage-card { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin: 6px 16px; padding: 8px 12px; border: 1px solid var(--border-2); border-radius: 8px; background: var(--surface); font-size: 12px; line-height: 1.5; }
+.usage-card.paused { border-color: var(--danger); }
+.usage-card.warning { border-color: #d29922; }
+.usage-card.recovery { border-color: var(--accent-2); }
+.usage-card-text { flex: 1 1 320px; min-width: 0; overflow-wrap: anywhere; }
+.usage-card-text div { color: var(--text-soft); }
+.usage-card-actions { display: flex; gap: 6px; }
+.usage-secondary { background: transparent; border: 1px solid var(--border-2); color: var(--text-soft); }
+.usage-limit { border: 1px solid var(--border); border-radius: 6px; margin: 10px 0 0; padding: 4px 12px 10px; }
+.usage-limit legend { font-size: 12px; font-weight: 600; color: var(--text-bright); padding: 0 4px; }
+.usage-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; font-size: 12px; color: var(--text-soft); }
+.usage-row label { display: flex; align-items: center; gap: 6px; }
+.usage-row input[type="number"] { width: 64px; background: var(--bg); border: 1px solid var(--border-2); color: var(--text); padding: 4px 6px; border-radius: 4px; text-align: right; }
+#usage-settings input[aria-invalid="true"] { border-color: var(--danger); }
+.usage-note { font-size: 11px; line-height: 1.5; color: var(--warning); text-align: right; }
+.usage-note.error { color: var(--danger); }
+.usage-explain { margin-top: 12px; font-size: 12px; line-height: 1.6; color: var(--text-soft); }
+.usage-explain strong { color: var(--text-bright); }
+.usage-explain ol { margin: 2px 0; padding-left: 20px; }
+.usage-explain p { margin: 0; }
+#usage-settings-status { min-height: 18px; margin-top: 8px; font-size: 12px; color: var(--text-soft); }
+/* 사용률까지 한 줄에 넣을 자리가 없는 창: 사용률을 머리줄 맨 위에 따로 둔다(문구 길이와 상관없이 다른 버튼과 겹치지 않는다). 탭 이름은 여러 줄로 쪼개지 않는다. */
+.tab-btn { white-space: nowrap; }
+@media (max-width: 1360px) {
+  header { position: relative; gap: 8px; padding-top: 26px; }
+  .usage-meter { position: absolute; top: 5px; right: 12px; flex-wrap: nowrap; }
+  #help-btn { margin-left: auto; }
+}
+@media (max-width: 1120px) {
+  .tabs { gap: 2px; }
+  .tab-btn { padding: 6px 7px; }
+}

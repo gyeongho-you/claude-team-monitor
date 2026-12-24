@@ -1,0 +1,16 @@
+[
+  { "name": "처음 값", "settings": {}, "errors": [] },
+  { "name": "둘 다 켜고 경고가 낮다", "settings": { "fiveHour": { "warnOn": true, "warnAt": 80, "pauseOn": true, "pauseAt": 90 } }, "errors": [] },
+  { "name": "경고가 정지와 같다", "settings": { "fiveHour": { "warnOn": true, "warnAt": 90, "pauseOn": true, "pauseAt": 90 } },
+    "errors": [{ "field": "fiveHour.warnAt", "message": "경고 기준은 정지 기준(90%)보다 낮아야 합니다" }] },
+  { "name": "주간도 따로 검사한다", "settings": { "sevenDay": { "warnOn": true, "warnAt": 97, "pauseOn": true, "pauseAt": 60 } },
+    "errors": [{ "field": "sevenDay.warnAt", "message": "경고 기준은 정지 기준(60%)보다 낮아야 합니다" }] },
+  { "name": "한쪽이 꺼져 있으면 비교하지 않는다", "settings": { "fiveHour": { "warnOn": true, "warnAt": 95 }, "sevenDay": { "warnAt": 99, "pauseOn": true, "pauseAt": 10 } }, "errors": [] },
+  { "name": "정지 100%는 저장된다", "settings": { "fiveHour": { "pauseOn": true, "pauseAt": 100 } }, "errors": [] },
+  { "name": "범위를 벗어났다", "settings": { "fiveHour": { "warnAt": 0 }, "sevenDay": { "pauseAt": 101 }, "graceMin": 0 },
+    "errors": [
+      { "field": "fiveHour.warnAt", "message": "1~100 사이의 정수를 입력하세요." },
+      { "field": "sevenDay.pauseAt", "message": "1~100 사이의 정수를 입력하세요." },
+      { "field": "graceMin", "message": "1~60 사이의 정수를 입력하세요." }
+    ] }
+]

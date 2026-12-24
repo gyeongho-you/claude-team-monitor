@@ -6,6 +6,7 @@
 
 use crate::paths::settings_path;
 use crate::timing::{STALL_IDLE_THRESHOLD_MS_DEFAULT, STALL_RECHECK_COOLDOWN_MS_DEFAULT};
+use crate::usage_limits::GuardSettings;
 use serde::{Deserialize, Serialize};
 
 // 사용자가 바꿀 수 있는 값만 여기 둔다 — LEAD_OFFLINE_GRACE_MS류(실측 CLI 성능에 맞춰 계산된 값)는
@@ -80,10 +81,40 @@ pub fn save_settings(partial: PartialAppSettings) -> AppSettings {
         member_model: partial.member_model.or_else(|| Some(current.member_model.to_string())),
     };
     let next = normalize(merged);
-    if let Err(e) = crate::json_file::write_json_file_atomic(&settings_path(), &next) {
+    if let Err(e) = merge_into_file(&settings_path(), &next) {
         eprintln!("[save_settings] settings.json 저장 실패: {e}");
     }
     next
+}
+
+/// 바꾼 항목만 고쳐 쓴다 — 서로 다른 설정 화면(정체 감시·모델, 사용 한도)이 상대의 값을 지우지 않는다.
+fn merge_into_file<T: Serialize>(path: &std::path::Path, changed: &T) -> Result<(), String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_object(path);
+    if let serde_json::Value::Object(new) = serde_json::to_value(changed).map_err(|e| e.to_string())? {
+        all.extend(new);
+    }
+    crate::json_file::write_json_file_atomic(path, &all).map_err(|e| e.to_string())
+}
+
+fn read_object(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    crate::json_file::read_json_text_guarded(path).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+const USAGE_LIMITS_KEY: &str = "usageLimits";
+
+/// 사용 한도 설정. 파일이나 값이 이상하면 모두 꺼진 처음 값이다.
+pub fn load_usage_settings() -> GuardSettings {
+    load_usage_settings_from(&settings_path())
+}
+
+fn load_usage_settings_from(path: &std::path::Path) -> GuardSettings {
+    GuardSettings::from_saved(read_object(path).get(USAGE_LIMITS_KEY))
+}
+
+pub fn save_usage_settings(settings: &GuardSettings) -> Result<(), String> {
+    merge_into_file(&settings_path(), &serde_json::json!({ USAGE_LIMITS_KEY: settings }))
 }
 
 #[tauri::command]
@@ -118,6 +149,23 @@ mod tests {
         let settings = normalize(PartialAppSettings::default());
         assert_eq!(settings.stall_idle_threshold_min, STALL_IDLE_THRESHOLD_MS_DEFAULT as f64 / 60_000.0);
         assert_eq!(settings.stall_cooldown_min, STALL_RECHECK_COOLDOWN_MS_DEFAULT as f64 / 60_000.0);
+    }
+
+    #[test]
+    fn usage_limits_and_other_settings_do_not_erase_each_other() {
+        let path = std::env::temp_dir().join(format!("ctm-settings-{}.json", uuid::Uuid::new_v4()));
+        assert_eq!(load_usage_settings_from(&path), GuardSettings::default(), "파일이 없으면 꺼짐");
+        let mut on = GuardSettings::default();
+        on.five_hour.pause_on = true;
+        merge_into_file(&path, &serde_json::json!({ USAGE_LIMITS_KEY: on })).unwrap();
+        merge_into_file(&path, &normalize(PartialAppSettings { stall_cooldown_min: Some(33.0), ..Default::default() })).unwrap();
+        assert_eq!(load_usage_settings_from(&path), on);
+        assert_eq!(read_object(&path)["stallCooldownMin"], 33.0);
+        for bad in [r#"{"stallCooldownMin":5}"#, r#"{"usageLimits":"x"}"#, r#"{"usageLimits":{"fiveHour":{"pauseOn":true,"pauseAt":900}}}"#, "[1]", "{깨짐"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(load_usage_settings_from(&path), GuardSettings::default(), "{bad}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

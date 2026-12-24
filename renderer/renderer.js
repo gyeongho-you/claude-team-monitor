@@ -5114,6 +5114,12 @@ async function sendMessageToLead(leadId, message) {
       await renderChat();
       return;
     }
+    if (result.status === 'paused') {
+      // 사용 한도로 일시정지 중 — 보내지 않았다. 쓴 내용은 남겨 두고 풀린 뒤 "재시도"로 보낼 수 있게 한다.
+      updatePendingChatTurn(leadId, localId, { kind: 'failed', failedReason: result.message });
+      await renderChat();
+      return;
+    }
     if (result.status === 'failed') {
       // main.ts의 resumeLead가 null을 반환한 경우(정지 실패 등으로 resume 자체를 포기) — 예전엔
       // 이걸 'sent'로 뭉뚱그려서 selectedLeadId가 null로 덮어써지며 대화창이 조용히 사라지는 것처럼
@@ -6201,7 +6207,7 @@ function renderRequests(allRequests) {
       // decided=false면 아무것도 바뀌지 않아 카드가 남고(다시 누를 수 있다), decided인데 delivered가 아니면 팀장만 아직 모르는 상태다.
       const notice = describeDecision(result, btn.dataset.deny ? 'deny' : 'approve');
       if (notice && notice.kind === 'undecided') requestErrors.set(reqId, notice.text);
-      else if (notice && notice.kind === 'undelivered') undeliveredNotices.set(reqId, notice.text);
+      else if (notice && (notice.kind === 'undelivered' || notice.kind === 'held')) undeliveredNotices.set(reqId, notice.text);
       // 앱 승인과 Claude 작업폴더 신뢰 확인은 별개다 — 아래 경고 배너의 "터미널에서 승인하기"로 한 번 열어 확인해야 팀원이 뜬다.
       else if (notice) alert(notice.text);
     } catch (err) {

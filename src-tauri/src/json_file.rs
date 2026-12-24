@@ -100,6 +100,13 @@ pub(crate) fn read_json_text_guarded_with(path: &Path, attempts: u32, gap: std::
 /// 잠금 때문에 앱이 영영 멈추는 것보다 드문 경합을 감수하는 쪽을 택한다(그때는 로그를 남긴다).
 pub struct FileLock(Option<PathBuf>);
 
+impl FileLock {
+    /// 잠금을 실제로 얻었는가(false면 잠금 없이 진행하는 중이다).
+    pub fn is_held(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 impl Drop for FileLock {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {

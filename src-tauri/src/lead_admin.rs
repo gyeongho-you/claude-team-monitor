@@ -67,7 +67,10 @@ pub async fn delete_lead_history_command(internal_id: String) -> DeleteLeadHisto
     }
 
     match remove_lead_record_at(&crate::paths::leads_path(), &crate::paths::session_history_path(), &internal_id).await {
-        Ok(()) => DeleteLeadHistoryResult { success: true, error: None },
+        Ok(()) => {
+            crate::usage_guard::forget(&internal_id);
+            DeleteLeadHistoryResult { success: true, error: None }
+        }
         Err(e) => DeleteLeadHistoryResult { success: false, error: Some(e) },
     }
 }

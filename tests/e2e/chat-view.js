@@ -26,6 +26,23 @@ function fakeBackend() {
     getPreviousTranscript: async (_lead, _session, before) => { const end = before ?? turns.length; const start = Math.max(0, end - 50); return { entries: turns.slice(start, end), start, total: turns.length }; },
     restartLead: async () => ({ id: 'lead-new' }),
   };
+  // 머리줄 점검용: 화면이 받을 사용률과 가장 긴 버전 글자
+  window.usage = { fiveHour: null, sevenDay: null };
+  known.getUsageStatus = async () => ({ now: Date.now(), staleMs: 600000, warnings: [], pause: null, recovery: null, settings: { fiveHour: {}, sevenDay: {} }, ...window.usage });
+  known.getAppVersion = async () => '0.2.10';
+  known.getBuildTime = async () => new Date(2026, 11, 24, 22, 48).getTime() / 1000;
+  window.headerProblems = () => { // 머리줄 글자·버튼의 실제 좌표로 겹침, 넘침, 쪼개진 탭을 찾는다
+    const items = ['header h1', ...[...document.querySelectorAll('.tab-btn')].map((_, i) => `.tab-btn:nth-child(${i + 1})`), '.usage-item:nth-child(1)', '.usage-item:nth-child(2)', '#help-btn', '#theme-toggle-btn', '#version-btn', '#last-updated'];
+    const boxes = items.map(sel => { const e = document.querySelector(sel); const r = document.createRange(); r.selectNodeContents(e); const a = r.getBoundingClientRect(), b = e.getBoundingClientRect(); return { sel, l: Math.min(a.left, b.left), r: Math.max(a.right, b.right), t: Math.min(a.top, b.top), b: Math.max(a.bottom, b.bottom) }; });
+    const out = [], header = document.querySelector('header').getBoundingClientRect();
+    boxes.forEach((x, i) => {
+      if (x.r - x.l < 1) out.push(`${x.sel} 안 보임`);
+      if (x.l < 0 || x.r > document.documentElement.clientWidth || x.t < header.top || x.b > header.bottom + 1) out.push(`${x.sel} 머리줄 밖`);
+      for (const y of boxes.slice(i + 1)) if (x.l < y.r - 0.5 && y.l < x.r - 0.5 && x.t < y.b - 0.5 && y.t < x.b - 0.5) out.push(`${x.sel} ↔ ${y.sel}`);
+    });
+    document.querySelectorAll('.tab-btn').forEach(e => { if (e.offsetHeight > 36) out.push(`탭 "${e.textContent}" 여러 줄`); });
+    return out;
+  };
   window.api = new Proxy(known, { get: (t, k) => t[k] || (async () => []) });
   window.turnY = n => { // n번 턴의 화면 위치(안 보이는 곳이면 음수이거나 아주 크다)
     const box = document.getElementById('chat-transcript');
@@ -73,6 +90,20 @@ async function main() {
     await sleep(1500);
     await run('window.pushRows()'); await sleep(300);
     await run(`document.querySelector('[data-lead="lead-old"]').click()`); await sleep(300);
+
+    await run(`document.getElementById('version-btn').classList.add('has-update')`);
+    for (const width of [900, 950, 1000, 1050, 1121, 1280, 1361, 1500]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 560, deviceScaleFactor: 1, mobile: false });
+      const found = [];
+      const values = { '25분 전 값': 'v(82, 3000, 25)', '100% 오래됨': 'v(100, 4e5, 23 * 60)', '100%와 날짜': 'v(100, 4e5, 0)', '확인 불가': 'null', '초기화됨': 'v(50, -5, 1)' };
+      for (const [name, value] of Object.entries(values)) {
+        const text = await run(`(async () => { const v = (used, s, min) => ({ used, resetsAt: Math.floor(Date.now() / 1000) + s, receivedAt: Date.now() - min * 60000 }); const x = ${value}; window.usage = { fiveHour: x, sevenDay: x }; await window.refreshUsage(); return document.getElementById('usage-meter').innerText; })()`);
+        for (const p of await run('headerProblems()')) found.push(`${name}: ${p}`);
+        if (!text.includes('5시간') || !text.includes('주간')) found.push(`${name}: 값이 안 보임`);
+      }
+      check(`머리줄 ${width}px: 사용률이 버튼·탭과 겹치지 않고 탭 이름이 한 줄이다`, !found.length, found.join(' / '));
+    }
+    await send('Emulation.clearDeviceMetricsOverride');
 
     const findBar = () => run(`getComputedStyle(document.getElementById('chat-find-bar')).display`);
     check('찾기 바는 열기 전에는 안 보인다', await findBar() === 'none');

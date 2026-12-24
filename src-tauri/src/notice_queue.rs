@@ -27,6 +27,7 @@ use crate::paths::pending_notices_path;
 use crate::resume::resume_lead;
 use crate::session_registry::{load_leads, load_leads_from, update_leads_required_at, LeadRecord};
 use crate::timing::{now_ms, MAX_NOTICE_DELIVERY_ATTEMPTS};
+use crate::usage_limits::FinishNotice;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -60,6 +61,9 @@ pub struct PendingNotice {
     pub origin: NoticeOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<i64>,
+    /// 팀장이 꺼져 있어도 깨워서 전달한다. 바로 깨워 전달했을 메시지(승인 결과 등)를 일시정지 때문에 대신 쌓아 둔 경우에만 켠다.
+    #[serde(rename = "wakeOffline", default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake_offline: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -126,7 +130,8 @@ pub(crate) fn migrate_pending_notices(raw: Vec<serde_json::Value>, leads: &[Lead
             .unwrap_or_else(|| format!("notice-{}-{}", now_ms(), uuid::Uuid::new_v4().simple()));
         let created_at = obj.get("createdAt").and_then(|v| v.as_i64()).unwrap_or_else(now_ms);
         let attempts = obj.get("attempts").and_then(|v| v.as_i64());
-        notices.push(PendingNotice { id, lead_internal_id, message, created_at, origin, attempts });
+        let wake_offline = obj.get("wakeOffline").and_then(|v| v.as_bool()).unwrap_or(false);
+        notices.push(PendingNotice { id, lead_internal_id, message, created_at, origin, attempts, wake_offline });
     }
     (notices, dirty)
 }
@@ -230,6 +235,7 @@ pub(crate) async fn queue_lead_notice_at(
         created_at: now_ms(),
         origin,
         attempts: None,
+        wake_offline: false,
     };
     with_pending_notices_lock_at(path, lock, move |notices| {
         notices.push(notice);
@@ -257,6 +263,7 @@ pub(crate) async fn queue_replacing_notice_at(
         created_at: now_ms(),
         origin,
         attempts: None,
+        wake_offline: false,
     };
     let (lead, marker) = (lead_internal_id.to_string(), marker.to_string());
     with_pending_notices_lock_at(path, lock, move |notices| {
@@ -275,6 +282,38 @@ pub async fn queue_replacing_notice(lead_internal_id: &str, marker: &str, messag
 /// queueLeadNotice(main.ts)와 동일 — 생성한 알림의 id를 반환한다.
 pub async fn queue_lead_notice(lead_internal_id: &str, message: &str, origin: NoticeOrigin) -> String {
     queue_lead_notice_at(&pending_notices_path(), pending_notices_lock(), lead_internal_id, message, origin).await
+}
+
+/// 일시정지가 풀리면 팀장이 꺼져 있어도 깨워서 전달할 알림을 쌓는다.
+pub async fn queue_waking_notice(lead_internal_id: &str, message: &str, origin: NoticeOrigin) -> String {
+    queue_waking_notice_at(&pending_notices_path(), pending_notices_lock(), lead_internal_id, message, origin).await
+}
+
+async fn queue_waking_notice_at(path: &Path, lock: &AsyncMutex<()>, lead_internal_id: &str, message: &str, origin: NoticeOrigin) -> String {
+    let id = queue_lead_notice_at(path, lock, lead_internal_id, message, origin).await;
+    with_pending_notices_lock_at(path, lock, |notices| {
+        let found = notices.iter_mut().find(|n| n.id == id);
+        (found.map(|n| n.wake_offline = true).is_some(), ())
+    })
+    .await;
+    id
+}
+
+/// 사용자가 팀장을 직접 끝냈다 — 쌓인 알림은 남기되 그 때문에 다시 깨우지는 않는다.
+pub async fn keep_asleep(lead_internal_id: &str) {
+    keep_asleep_at(&pending_notices_path(), pending_notices_lock(), lead_internal_id).await;
+}
+
+async fn keep_asleep_at(path: &Path, lock: &AsyncMutex<()>, lead_internal_id: &str) {
+    with_pending_notices_lock_at(path, lock, |notices| {
+        let mut dirty = false;
+        for n in notices.iter_mut().filter(|n| n.lead_internal_id == lead_internal_id && n.wake_offline) {
+            n.wake_offline = false;
+            dirty = true;
+        }
+        (dirty, ())
+    })
+    .await;
 }
 
 pub(crate) async fn cancel_queued_notice_at(
@@ -350,13 +389,23 @@ pub fn is_lead_too_busy_to_interrupt(agent: &AgentEntry) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn compute_finished_member_notifications(live_rows: &[SessionRow], leads: &[LeadRecord]) -> Vec<(String, String)> {
+    compute_finished_with(live_rows, leads, &crate::usage_guard::finish_notice)
+}
+
+fn compute_finished_with(live_rows: &[SessionRow], leads: &[LeadRecord], finish_notice: &dyn Fn(&str) -> FinishNotice) -> Vec<(String, String)> {
     let mut to_notify: Vec<(String, String)> = Vec::new();
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
     for row in live_rows.iter().filter(|r| !r.is_lead) {
         let Some(id) = row.agent.id.clone() else { continue };
         let status = get_status(row.agent.status.as_deref(), row.agent.state.as_deref());
         let prev = guard.last_member_status.get(&id).cloned();
-        if prev.as_deref() == Some("busy") && !status.is_empty() && status != "busy" {
+        let finished = prev.as_deref() == Some("busy") && !status.is_empty() && status != "busy";
+        // 사용 한도 때문에 정리하고 멈춘 팀원은 일을 끝낸 것이 아니다.
+        let notice = if finished { finish_notice(&id) } else { FinishNotice::Skip };
+        if notice == FinishNotice::Later {
+            continue; // 마지막 상태를 그대로 두어 다음 폴링에서 다시 판단한다
+        }
+        if notice == FinishNotice::Send {
             if let Some(lead_short_id) = &row.lead_id {
                 if let Some(lead_rec) = leads.iter().find(|l| &l.id == lead_short_id) {
                     if let Some(internal_id) = lead_rec.internal_id.clone() {
@@ -420,6 +469,8 @@ struct DeliveryPorts {
     resume: Arc<dyn Fn(String, String) -> BoxFuture<Option<String>> + Send + Sync>,
     // 세션 짧은 id -> attach 터미널이 열려있는지.
     is_attach_terminal_open: Arc<dyn Fn(String) -> bool + Send + Sync>,
+    /// 사용 한도로 일시정지 중인가 — 그동안은 시도 횟수를 쓰지 않고 대기열에 둔다.
+    is_paused: fn() -> bool,
 }
 
 /// resumeLead를 queue_lead_operation으로 감싸 호출하는 공통 진입점 — β의 resume_lead_command와
@@ -446,6 +497,7 @@ fn real_delivery_ports() -> DeliveryPorts {
     DeliveryPorts {
         resume: Arc::new(|internal_id, message| Box::pin(resume_via_queue(internal_id, message))),
         is_attach_terminal_open: Arc::new(|id| is_attach_terminal_open_for(&id)),
+        is_paused: crate::usage_guard::is_paused,
     }
 }
 
@@ -491,6 +543,7 @@ fn decide_group(notices: &[PendingNotice], lead_rec: Option<&LeadRecord>, live_a
             Some(internal_id) => GroupDecision::Deliver { internal_id },
             None => GroupDecision::Keep, // internalId 없는 낡은 레코드는 큐/재개 모두 못 탄다
         },
+        (Some(lead), None) if notices.iter().any(|n| n.wake_offline) => lead.internal_id.clone().map_or(GroupDecision::Keep, |internal_id| GroupDecision::Deliver { internal_id }),
         _ => GroupDecision::Keep,
     }
 }
@@ -534,14 +587,29 @@ fn deliver_dequeue_step(current: &mut Vec<PendingNotice>, agents: &[AgentEntry],
     (dirty, to_deliver)
 }
 
+/// 일시정지 때문에 보내지 않은 알림을 되돌린다. 실패가 아니므로 시도 횟수에서 뺀다.
+async fn put_back_uncounted(path: &Path, lock: &AsyncMutex<()>, attempted: Vec<PendingNotice>) {
+    with_pending_notices_lock_at(path, lock, |current| {
+        current.extend(attempted.into_iter().map(|n| PendingNotice { attempts: n.attempts.map(|a| a - 1).filter(|a| *a > 0), ..n }));
+        (true, ())
+    })
+    .await;
+}
+
 /// resumeLead(D-6)가 None을 반환하거나(정상 실패) 큐 작업 자체가 panic해도(resume_via_queue가
 /// 흡수) 이미 큐에서 빠진 이 알림들을 다시 큐로 되돌린다. requeuePendingNotices(main.ts)와 동일한
 /// "그 사이 다른 경로가 새로 쌓아뒀을 수 있는 항목을 안 덮어쓴다"는 성질을 with_pending_notices_lock
 /// (extend, 덮어쓰기 아님)으로 그대로 얻는다.
 async fn dispatch_delivery(path: std::path::PathBuf, lock: &'static AsyncMutex<()>, internal_id: String, message: String, attempted_notices: Vec<PendingNotice>, ports: DeliveryPorts) {
+    if (ports.is_paused)() {
+        return put_back_uncounted(&path, lock, attempted_notices).await;
+    }
     let result = (ports.resume)(internal_id.clone(), message).await;
     if result.is_some() {
         return;
+    }
+    if (ports.is_paused)() {
+        return put_back_uncounted(&path, lock, attempted_notices).await; // 보내는 사이 일시정지됐다
     }
     let attempts = attempted_notices.first().and_then(|n| n.attempts).unwrap_or(0);
     log_critical(&format!(
@@ -615,6 +683,9 @@ pub(crate) fn reply_dequeue_step(
 }
 
 async fn dispatch_reply(path: std::path::PathBuf, lock: &'static AsyncMutex<()>, short_id: String, message: String, attempted: Vec<PendingNotice>) {
+    if crate::usage_guard::is_paused() {
+        return put_back_uncounted(&path, lock, attempted).await;
+    }
     // argv 한도와는 무관하지만, 앱 전체가 긴 지시문을 같은 방식(파일 안내문)으로 다루므로 화면의 전달 판정도 그대로 맞는다.
     match crate::daemon_reply::reply_to_session(&short_id, &resolve_long_prompt(&message)).await {
         Ok(()) => log_critical(&format!("[deliverPendingNotices] 팀장 {short_id}이(가) 일하는 중이라 정지 없이 대기 중이던 알림을 도중에 바로 전달했습니다.")),
@@ -636,6 +707,9 @@ async fn dispatch_reply(path: std::path::PathBuf, lock: &'static AsyncMutex<()>,
 /// 안 된다(main.ts도 이 함수를 await하지 않는다).
 #[cfg_attr(test, allow(dead_code))]
 pub async fn deliver_pending_notices(agents: &[AgentEntry], leads: &[LeadRecord]) {
+    if crate::usage_guard::is_paused() {
+        return; // 풀릴 때까지 대기열에 그대로 둔다
+    }
     // 일하는 팀장 앞으로 쌓인 알림은 정지 없이 바로 끼워 넣는다(위 설명 참고) — 나머지는 아래 기존 경로.
     let reply_jobs = with_pending_notices_lock(|current| {
         // 정지·재개가 아니라 reply라서 터미널이 열려 있어도 전달한다(attach 때문에 건너뛰지 않는다) — 그래서 attach 조건은 항상 거짓.
@@ -665,6 +739,8 @@ pub enum SendToLeadResult {
     Queued { id: String },
     Sent { id: String },
     Failed,
+    /// 사용 한도로 일시정지 중이라 보내지 않았다
+    Paused { message: String },
 }
 
 #[tauri::command]
@@ -672,6 +748,19 @@ pub async fn send_to_lead_command(lead_id: String, message: String) -> SendToLea
     let Some(lead) = load_leads().into_iter().find(|l| l.id == lead_id) else {
         return SendToLeadResult::NotFound;
     };
+    if let Some(message) = crate::usage_guard::block_reason() {
+        return SendToLeadResult::Paused { message };
+    }
+    let result = send_to_lead(lead, message).await;
+    if let SendToLeadResult::Sent { id } = &result {
+        // 사용자가 직접 말을 걸어 이미 깨웠다 — '모두 이어하기'가 또 깨우지 않게 한다.
+        crate::usage_guard::forget(id);
+    }
+    result
+}
+
+async fn send_to_lead(lead: LeadRecord, message: String) -> SendToLeadResult {
+    let lead_id = lead.id.clone();
     let agents = fetch_agents_typed_async().await;
     let agent = agents.iter().find(|a| a.id.as_deref() == Some(lead_id.as_str()));
     // 살아있는 팀장(일하는 중이든 쉬는 중이든)에게는 정지·대기열 없이 터미널처럼 바로 reply로 전달한다 — 일하는 중이면 하던 작업을
@@ -746,6 +835,8 @@ pub fn get_pending_notice_ids_command(lead_id: String) -> Vec<PendingNoticeIdInf
 pub struct RequestDecisionOutcome {
     pub decided: bool,
     pub delivered: bool,
+    /// 사용 한도로 일시정지 중이라 대기열에 두었다 — 풀리면 전달된다.
+    pub held: bool,
     /// 승인한 폴더가 Claude 작업폴더 신뢰 확인(최초 1회)을 아직 못 거쳤다 — 앱 승인과는 별개라, 이 상태로는 팀원 시작이 실패한다.
     #[serde(rename = "needsTrust")]
     pub needs_trust: bool,
@@ -793,21 +884,46 @@ struct DecisionPorts {
     needs_trust: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// 팀장에게 결정을 전달한다(internalId, 메시지). 전달됐으면 true.
     deliver: Box<dyn Fn(String, String) -> BoxFuture<bool> + Send + Sync>,
+    /// 일시정지 중이면 대기열에 두고 true, 아니면 아무것도 하지 않고 false.
+    hold: Box<dyn Fn(String, String) -> BoxFuture<bool> + Send + Sync>,
+}
+
+/// 결정을 팀장에게 전달하거나, 일시정지 중이면 보류한다. (전달됨, 보류됨)
+async fn tell_decision(ports: &DecisionPorts, internal_id: String, message: String) -> (bool, bool) {
+    if (ports.hold)(internal_id.clone(), message.clone()).await {
+        return (false, true);
+    }
+    let delivered = (ports.deliver)(internal_id.clone(), message.clone()).await;
+    // 전달하는 사이 일시정지됐을 수 있다.
+    let held = !delivered && (ports.hold)(internal_id, message).await;
+    (delivered, held)
 }
 
 fn real_decision_ports() -> DecisionPorts {
     DecisionPorts {
         requests_dir: crate::paths::requests_dir(),
         leads_path: crate::paths::leads_path(),
-        stop_member: Box::new(|id| Box::pin(crate::resume::ensure_stopped(id))),
+        stop_member: Box::new(|id| {
+            crate::usage_guard::forget(&id);
+            Box::pin(crate::resume::ensure_stopped(id))
+        }),
         needs_trust: Box::new(|dir| !crate::claude_readiness::check_directory_claude_ready(dir).ready),
         deliver: Box::new(|internal_id, message| Box::pin(async move { resume_via_queue(internal_id, message).await.is_some() })),
+        hold: Box::new(|internal_id, message| {
+            Box::pin(async move {
+                let paused = crate::usage_guard::is_paused();
+                if paused {
+                    queue_waking_notice(&internal_id, &message, NoticeOrigin::System).await;
+                }
+                paused
+            })
+        }),
     }
 }
 
 /// 결정하지 못했다 — 요청은 그대로 pending이라 다시 누를 수 있다.
 fn not_decided(error: impl Into<String>) -> RequestDecisionOutcome {
-    RequestDecisionOutcome { decided: false, delivered: false, needs_trust: false, error: Some(error.into()) }
+    RequestDecisionOutcome { decided: false, delivered: false, held: false, needs_trust: false, error: Some(error.into()) }
 }
 
 fn read_pending_request(dir: &std::path::Path, request_id: &str) -> Result<MemberRequest, RequestDecisionOutcome> {
@@ -875,8 +991,8 @@ async fn approve_request_with(ports: &DecisionPorts, request_id: &str) -> Reques
         return not_decided("승인 내용은 반영했지만 요청 상태를 기록하지 못했습니다. 다시 누르면 마무리됩니다.");
     }
     drop(claim); // 전달은 오래 걸릴 수 있다. 여기부터는 파일에 기록된 상태가 중복을 막는다.
-    let delivered = (ports.deliver)(internal_id, message).await;
-    RequestDecisionOutcome { decided: true, delivered, needs_trust, error: None }
+    let (delivered, held) = tell_decision(ports, internal_id, message).await;
+    RequestDecisionOutcome { decided: true, delivered, held, needs_trust, error: None }
 }
 
 #[tauri::command]
@@ -899,7 +1015,7 @@ async fn deny_request_with(ports: &DecisionPorts, request_id: &str) -> RequestDe
     }
     drop(claim);
     let Some(internal_id) = internal_id else {
-        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false, error: None };
+        return RequestDecisionOutcome { decided: true, delivered: false, held: false, needs_trust: false, error: None };
     };
     let message = if req.is_stop_member() {
         format!(
@@ -912,8 +1028,8 @@ async fn deny_request_with(ports: &DecisionPorts, request_id: &str) -> RequestDe
             req.requested_dir.clone().unwrap_or_default()
         )
     };
-    let delivered = (ports.deliver)(internal_id, message).await;
-    RequestDecisionOutcome { decided: true, delivered, needs_trust: false, error: None }
+    let (delivered, held) = tell_decision(ports, internal_id, message).await;
+    RequestDecisionOutcome { decided: true, delivered, held, needs_trust: false, error: None }
 }
 
 #[cfg(test)]
@@ -984,7 +1100,7 @@ mod tests {
     }
 
     fn fake_notice(id: &str, lead_internal_id: &str, origin: NoticeOrigin) -> PendingNotice {
-        PendingNotice { id: id.to_string(), lead_internal_id: lead_internal_id.to_string(), message: format!("msg-{id}"), created_at: 1_000, origin, attempts: None }
+        PendingNotice { id: id.to_string(), lead_internal_id: lead_internal_id.to_string(), message: format!("msg-{id}"), created_at: 1_000, origin, attempts: None, wake_offline: false }
     }
 
     // ------------------------------------------------------------------------------------
@@ -1351,11 +1467,11 @@ mod tests {
     }
 
     fn always_fail_ports() -> DeliveryPorts {
-        DeliveryPorts { resume: Arc::new(|_, _| Box::pin(async { None })), is_attach_terminal_open: Arc::new(|_| false) }
+        DeliveryPorts { resume: Arc::new(|_, _| Box::pin(async { None })), is_attach_terminal_open: Arc::new(|_| false), is_paused: || false }
     }
 
     fn always_succeed_ports() -> DeliveryPorts {
-        DeliveryPorts { resume: Arc::new(|_, _| Box::pin(async { Some("resumed-id".to_string()) })), is_attach_terminal_open: Arc::new(|_| false) }
+        DeliveryPorts { resume: Arc::new(|_, _| Box::pin(async { Some("resumed-id".to_string()) })), is_attach_terminal_open: Arc::new(|_| false), is_paused: || false }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1445,7 +1561,7 @@ mod tests {
         let leads = vec![fake_lead("internal-attach", "lead-attach")];
         let agents = vec![fake_agent("lead-attach", "idle")];
         let mut current = vec![fake_notice("n1", "internal-attach", NoticeOrigin::User)];
-        let ports = DeliveryPorts { resume: Arc::new(|_, _| Box::pin(async { None })), is_attach_terminal_open: Arc::new(|_| true) };
+        let ports = DeliveryPorts { resume: Arc::new(|_, _| Box::pin(async { None })), is_attach_terminal_open: Arc::new(|_| true), is_paused: || false };
 
         let (dirty, to_deliver) = deliver_dequeue_step(&mut current, &agents, &leads, &ports);
         assert!(!dirty);
@@ -1490,6 +1606,7 @@ mod tests {
                 log.lock().unwrap().push(internal_id);
                 Box::pin(async move { deliver_ok })
             }),
+            hold: Box::new(|_, _| Box::pin(async { false })),
         };
         DecisionFixture { root, ports, delivered }
     }
@@ -1569,6 +1686,90 @@ mod tests {
         assert!(!deny_request_with(&f.ports, "twice-1").await.decided, "이미 승인된 요청은 거부로 바꿀 수 없다");
         // 처리 중 표시가 남아 있지 않아야 한다
         assert!(DecisionClaim::take("twice-1").is_some());
+    }
+
+    #[test]
+    fn a_finish_seen_during_a_resume_is_reported_once_the_result_is_known() {
+        let key = "test-notify-usage-resume";
+        let leads = vec![fake_lead("internal-usage", "lead-usage")];
+        let poll = |status: &str, notice: FinishNotice| compute_finished_with(&[fake_session_row(key, status, "lead-usage", None)], &leads, &|_| notice).len();
+        assert_eq!([poll("busy", FinishNotice::Send), poll("idle", FinishNotice::Later), poll("idle", FinishNotice::Later), poll("idle", FinishNotice::Send), poll("idle", FinishNotice::Send)], [0, 0, 0, 1, 0]);
+        assert_eq!([poll("busy", FinishNotice::Send), poll("idle", FinishNotice::Skip), poll("idle", FinishNotice::Send)], [0, 0, 0], "정리만 하고 멈춘 것은 끝냈다고 알리지 않는다");
+        state().lock().unwrap_or_else(|e| e.into_inner()).last_member_status.remove(key);
+    }
+
+    #[tokio::test]
+    async fn a_decision_made_while_paused_is_kept_for_later_instead_of_lost() {
+        let mut f = decision_fixture("held", true, true);
+        let queue = temp_pending_notices_path("held");
+        let path = queue.clone();
+        f.ports.hold = Box::new(move |internal, message| {
+            let path = path.clone();
+            Box::pin(async move {
+                queue_waking_notice_at(&path, &AsyncMutex::new(()), &internal, &message, NoticeOrigin::System).await;
+                true
+            })
+        });
+        f.save_lead("lead-1");
+        f.write_request("held-1", "lead-1", "dir-approval");
+        let out = approve_request_with(&f.ports, "held-1").await;
+        assert!(out.decided && out.held && !out.delivered);
+        assert_eq!((f.status("held-1").as_str(), f.approved().len()), ("approved", 1), "승인 자체는 바로 반영된다");
+        assert!(f.delivered.lock().unwrap().is_empty(), "팀장을 깨우지 않는다");
+
+        // 풀린 뒤에는 그 사이 꺼진 팀장도 깨워 전달한다. 평범한 알림만 있으면 깨우지 않는다.
+        let mut waiting = load_pending_notices_from(&queue);
+        assert!(waiting[0].wake_offline);
+        waiting.push(fake_notice("plain", "internal-b", NoticeOrigin::System));
+        let leads = [fake_lead("internal-a", "lead-1"), fake_lead("internal-b", "lead-2")];
+        let (_, jobs) = deliver_dequeue_step(&mut waiting, &[], &leads, &always_succeed_ports());
+        assert_eq!(jobs.iter().map(|j| j.0.as_str()).collect::<Vec<_>>(), ["internal-a"]);
+        assert_eq!(waiting.len(), 1);
+
+        // 사용자가 그 팀장을 직접 끝냈으면 깨우지 않지만 알림은 남는다
+        keep_asleep_at(&queue, &AsyncMutex::new(()), "internal-a").await;
+        let mut left = load_pending_notices_from(&queue);
+        assert!(deliver_dequeue_step(&mut left, &[], &leads, &always_succeed_ports()).1.is_empty() && left.len() == 1);
+        let _ = std::fs::remove_file(&queue);
+    }
+
+    #[tokio::test]
+    async fn notices_wait_untouched_while_paused_and_go_out_after() {
+        static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+        let lock = LOCK.get_or_init(|| AsyncMutex::new(()));
+        let path = temp_pending_notices_path("paused");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ports = |paused: fn() -> bool| {
+            let calls = calls.clone();
+            DeliveryPorts {
+                resume: Arc::new(move |_, _| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Some("id".to_string()) })
+                }),
+                is_attach_terminal_open: Arc::new(|_| false),
+                is_paused: paused,
+            }
+        };
+        let (leads, agents) = ([fake_lead("internal-p", "lead-p")], [fake_agent("lead-p", "idle")]);
+        for _ in 0..MAX_NOTICE_DELIVERY_ATTEMPTS + 2 {
+            let mut current = load_pending_notices_from(&path);
+            if current.is_empty() {
+                current.push(fake_notice("n1", "internal-p", NoticeOrigin::User));
+            }
+            let (_, jobs) = deliver_dequeue_step(&mut current, &agents, &leads, &ports(|| true));
+            save_pending_notices_to(&path, &current);
+            for (internal, message, attempted) in jobs {
+                dispatch_delivery(path.clone(), lock, internal, message, attempted, ports(|| true)).await;
+            }
+        }
+        let mut kept = load_pending_notices_from(&path);
+        assert_eq!((kept.len(), kept[0].attempts, calls.load(std::sync::atomic::Ordering::SeqCst)), (1, None, 0), "횟수도 쓰지 않고 그대로 남는다");
+        let (_, jobs) = deliver_dequeue_step(&mut kept, &agents, &leads, &ports(|| false));
+        for (internal, message, attempted) in jobs {
+            dispatch_delivery(path.clone(), lock, internal, message, attempted, ports(|| false)).await;
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// 팀원 종료처럼 오래 걸리는 처리 도중에 또 눌러도 한 번만 처리된다.

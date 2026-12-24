@@ -7,5 +7,10 @@ fn main() {
     app_lib::mcp_server::run_stdio();
     return;
   }
+  // claude의 상태 표시줄이 사용 한도 값을 넘겨주려고 부른 경우(usage_collector.rs 설명 참고).
+  if std::env::args().nth(1).as_deref() == Some(app_lib::usage_collector::COLLECTOR_FLAG) {
+    app_lib::usage_collector::run();
+    return;
+  }
   app_lib::run();
 }

@@ -154,6 +154,9 @@ pub async fn change_session_model_command(id: String, model: String) -> ChangeMo
     if !is_safe_id(&id) {
         return fail("세션 id가 올바르지 않습니다.");
     }
+    if let Some(reason) = crate::usage_guard::block_reason() {
+        return fail(&reason); // 모델을 바꾸려면 세션을 멈췄다 깨워야 한다
+    }
     let message = notice_for(&model);
     if let Some(lead) = crate::session_registry::load_leads().into_iter().find(|l| l.id == id) {
         let Some(internal_id) = lead.internal_id.clone() else { return fail("이 팀장 기록에 내부 id가 없어 재개할 수 없습니다.") };

@@ -16,12 +16,14 @@
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="cleanup">세션 정리</button>
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="app-settings">앱 설정</button>
     </nav>
+    <button id="usage-meter" class="usage-meter" aria-label="Claude 사용 한도 — 누르면 설정을 엽니다"></button>
     <button id="help-btn" title="도움말 — 화면별 기능 안내" aria-label="도움말">?</button>
     <button id="theme-toggle-btn" title="다크/라이트 모드 전환" aria-label="다크/라이트 모드 전환">🌙</button>
     <button id="version-btn" class="version-text" title="앱 버전 — 누르면 앱 설정 탭에서 새 버전을 확인합니다"></button>
     <span id="last-updated"></span>
   </header>
 
+  <div id="usage-banner" role="status" aria-live="polite"></div>
   <div id="request-alerts-list" role="status" aria-live="polite"></div>
   <div id="stall-alerts-list" role="alert" aria-live="assertive"></div>
   <div id="unapproved-dir-list" role="alert" aria-live="assertive"></div>
@@ -299,6 +301,7 @@
       <nav id="settings-nav" class="settings-nav">
         <button data-settings-section="stall">정체 감시</button>
         <button data-settings-section="model">모델</button>
+        <button data-settings-section="usage">사용 한도</button>
         <button data-settings-section="skills">스킬</button>
         <button data-settings-section="panel">오른쪽 패널</button>
         <button data-settings-section="about">앱 정보 · 업데이트</button>
@@ -326,6 +329,48 @@
           <span><select id="member-model-select"><option value="default">Claude 설정 따름</option><option value="haiku">Haiku</option><option value="sonnet">Sonnet</option><option value="opus">Opus</option><option value="fable">Fable</option></select></span>
         </label>
         <div id="model-settings-status"></div>
+      </div>
+
+      <div class="settings-card" id="usage-settings" data-section="usage">
+        <h2>사용 한도</h2>
+        <p class="form-hint">Claude 구독의 5시간 한도와 주간 한도가 기준에 닿으면 알리거나 멈춥니다. 값은 앱에서 새로 띄운 세션이 응답할 때 받습니다(이 기능이 생기기 전에 띄운 세션은 제외). 10분 넘게 새 값이 없으면 그 값만으로 경고하거나 멈추지 않습니다. 바꾸면 바로 저장됩니다.</p>
+        <fieldset class="usage-limit">
+          <legend>5시간 한도</legend>
+          <div class="usage-row">
+            <label><input type="checkbox" data-usage-field="fiveHour.warnOn" /> 경고</label>
+            <span><input type="number" data-usage-field="fiveHour.warnAt" min="1" max="100" step="1" aria-label="5시간 한도 경고 기준" /> % 이상이면 알림</span>
+          </div>
+          <div class="usage-note" data-usage-note="fiveHour.warnAt" role="status"></div>
+          <div class="usage-row">
+            <label><input type="checkbox" data-usage-field="fiveHour.pauseOn" /> 일시정지</label>
+            <span><input type="number" data-usage-field="fiveHour.pauseAt" min="1" max="100" step="1" aria-label="5시간 한도 일시정지 기준" /> % 이상이면 멈춤</span>
+          </div>
+          <div class="usage-note" data-usage-note="fiveHour.pauseAt" role="status"></div>
+        </fieldset>
+        <fieldset class="usage-limit">
+          <legend>주간 한도</legend>
+          <div class="usage-row">
+            <label><input type="checkbox" data-usage-field="sevenDay.warnOn" /> 경고</label>
+            <span><input type="number" data-usage-field="sevenDay.warnAt" min="1" max="100" step="1" aria-label="주간 한도 경고 기준" /> % 이상이면 알림</span>
+          </div>
+          <div class="usage-note" data-usage-note="sevenDay.warnAt" role="status"></div>
+          <div class="usage-row">
+            <label><input type="checkbox" data-usage-field="sevenDay.pauseOn" /> 일시정지</label>
+            <span><input type="number" data-usage-field="sevenDay.pauseAt" min="1" max="100" step="1" aria-label="주간 한도 일시정지 기준" /> % 이상이면 멈춤</span>
+          </div>
+          <div class="usage-note" data-usage-note="sevenDay.pauseAt" role="status"></div>
+        </fieldset>
+        <div class="usage-explain">
+          <strong>일시정지 기준을 넘으면</strong>
+          <ol data-usage-explain></ol>
+          <p>이 앱에 등록되지 않은 Claude는 멈추지 않습니다.</p>
+        </div>
+        <label class="settings-field">정리 시간
+          <span><input type="number" data-usage-field="graceMin" min="1" max="60" step="1" /> 분</span>
+        </label>
+        <div class="usage-note" data-usage-note="graceMin" role="status"></div>
+        <label class="settings-check"><input type="checkbox" data-usage-field="autoResume" /> 한도가 초기화되면 자동으로 이어하기</label>
+        <div id="usage-settings-status" role="status"></div>
       </div>
 
       <div class="settings-card" id="skills-card" data-section="skills">
@@ -720,8 +765,10 @@
   <script src="lib/chatAttachments.js"></script>
   <script src="lib/chatView.js"></script>
   <script src="lib/requestDecision.js"></script>
+  <script src="lib/usageLimits.js"></script>
   <script src="tauri-bridge.js"></script>
   <script src="lib/inputDiag.js"></script>
   <script src="renderer.js"></script>
+  <script src="usageView.js"></script>
 </body>
 </html>

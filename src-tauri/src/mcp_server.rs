@@ -57,6 +57,10 @@ pub trait Backend {
     fn random_hex8(&self) -> String;
     fn new_uuid(&self) -> String;
     fn cwd(&self) -> String;
+    /// 사용 한도로 일시정지 중이면 팀장에게 돌려줄 이유
+    fn block_reason(&self) -> Option<String> {
+        None
+    }
     /// HTTP 방식에서 토큰으로 알아낸 호출 팀장의 sessionId(stdio는 부모 pid로 찾으므로 None)
     fn caller_session_id(&self) -> Option<String> {
         None
@@ -215,6 +219,9 @@ fn spawn_team_member(be: &dyn Backend, args: &Value) -> Value {
     let (Some(target_dir), Some(instruction), Some(label)) = (get("targetDir"), get("instruction"), get("label")) else {
         return error_result("targetDir, instruction, label은 모두 문자열로 필요합니다.");
     };
+    if let Some(reason) = be.block_reason() {
+        return error_result(reason);
+    }
     let role = get("role").filter(|r| !r.is_empty());
     let model = get("model");
 
@@ -507,6 +514,9 @@ pub fn handle_message(be: &dyn Backend, msg: &Value) -> Option<Value> {
 struct RealBackend;
 
 impl Backend for RealBackend {
+    fn block_reason(&self) -> Option<String> {
+        crate::usage_guard::block_reason_for_lead()
+    }
     fn member_templates(&self) -> Vec<MemberTemplate> {
         crate::member_templates::load_member_templates()
     }
@@ -551,6 +561,9 @@ impl Backend for RealBackend {
 pub fn handle_message_for_session(session_id: &str, msg: &Value) -> Option<Value> {
     struct SessionBackend(String);
     impl Backend for SessionBackend {
+        fn block_reason(&self) -> Option<String> {
+            RealBackend.block_reason()
+        }
         fn agents(&self) -> Result<Vec<AgentEntry>, String> {
             RealBackend.agents()
         }
@@ -674,6 +687,7 @@ mod tests {
         ppid: Option<i64>,
         spawn_result: Option<String>,
         not_ready: Option<String>,
+        paused: Option<String>,
         spawned: RefCell<Vec<(Vec<String>, String, String)>>,
         leads_after_spawn: Option<Value>,
         counter: RefCell<u32>,
@@ -698,7 +712,7 @@ mod tests {
         fn new(agents: Vec<AgentEntry>) -> Fake {
             let dir = std::env::temp_dir().join(format!("ctm-mcp-test-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            Fake { dir, agents: Ok(agents), ppid: Some(100), spawn_result: Some("abcd1234".to_string()), not_ready: None, spawned: RefCell::new(vec![]), leads_after_spawn: None, counter: RefCell::new(0) }
+            Fake { dir, agents: Ok(agents), ppid: Some(100), spawn_result: Some("abcd1234".to_string()), not_ready: None, paused: None, spawned: RefCell::new(vec![]), leads_after_spawn: None, counter: RefCell::new(0) }
         }
         fn put_leads(&self, leads: Value) {
             std::fs::write(self.leads_path(), serde_json::to_string(&leads).unwrap()).unwrap();
@@ -712,6 +726,9 @@ mod tests {
     }
 
     impl Backend for Fake {
+        fn block_reason(&self) -> Option<String> {
+            self.paused.clone()
+        }
         fn agents(&self) -> Result<Vec<AgentEntry>, String> {
             self.agents.clone()
         }
@@ -817,6 +834,16 @@ mod tests {
         let be = Fake::new(vec![agent("lead1", "sess-lead", 100, "background", None)]); // 찾았지만 leads.json에 없음
         let r = call_tool(&be, "spawn_team_member", &json!({"targetDir": abs("repo"), "instruction": "x", "label": "a"}));
         assert!(is_error(&r) && text_of(&r).contains("register_as_lead"));
+    }
+
+    #[test]
+    fn spawn_is_refused_with_a_reason_while_paused_for_usage_limits() {
+        let mut be = Fake::new(vec![agent("lead1", "sess-lead", 100, "background", None)]);
+        be.put_leads(json!([{"id":"lead1","sessionId":"sess-lead","targetDir":abs("main"),"approvedMembers":[abs("ok")]}]));
+        be.paused = Some("5시간 한도로 일시정지".to_string());
+        let r = call_tool(&be, "spawn_team_member", &json!({"targetDir": abs("ok"), "instruction": "x", "label": "a"}));
+        assert!(is_error(&r) && text_of(&r).contains("일시정지"));
+        assert!(be.spawned.borrow().is_empty());
     }
 
     #[test]

@@ -319,6 +319,14 @@
   }
 
   // ---- 설정 ----
+  // ---- 사용 한도 ----
+  const getUsageStatus = () => invoke('get_usage_status_command');
+  const saveUsageSettings = settings => invoke('save_usage_settings_command', { settings });
+  const releaseUsagePause = () => invoke('release_usage_pause_command');
+  const resumeUsageSessions = () => invoke('resume_usage_sessions_command');
+  const dismissUsageRecovery = () => invoke('dismiss_usage_recovery_command');
+  const dismissUsageWarning = kind => invoke('dismiss_usage_warning_command', { kind });
+
   async function getSettings() {
     return invoke('get_settings_command');
   }
@@ -386,6 +394,12 @@
     dismissStallAlert,
     getSettings,
     updateSettings,
+    getUsageStatus,
+    saveUsageSettings,
+    releaseUsagePause,
+    resumeUsageSessions,
+    dismissUsageRecovery,
+    dismissUsageWarning,
     setLeadAutoStallNudge,
     updateLeadLabel,
     restartLead,
