@@ -22,7 +22,7 @@ fn started_copy_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| Regex::new(r"(?i)started a copy as\s*([a-f0-9]+)").expect("고정 패턴"))
 }
 
-fn strip_ansi(stdout: &str) -> String {
+pub(crate) fn strip_ansi(stdout: &str) -> String {
     ansi_pattern().replace_all(stdout, "").into_owned()
 }
 

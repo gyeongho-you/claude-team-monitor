@@ -28,9 +28,9 @@ use std::collections::HashSet;
 use crate::logging::log_critical;
 use crate::long_prompt_guard::resolve_long_prompt;
 use crate::paths::{member_templates_path, members_dir, requests_dir, skill_dest_dir, skill_src_path};
-use crate::resume::{find_session_id_by_short_id_retrying, resume_lead, run_claude_bg, stop_session};
-use crate::session_registry::{load_leads, load_leads_from, load_members, load_members_from, register_member, register_member_in, update_leads_required, update_leads_required_at, with_leads_lock, LeadRecord, MemberRecord};
-use crate::timing::{now_ms, RUN_CLAUDE_TIMEOUT_MS};
+use crate::resume::{ensure_stopped, find_session_id_by_short_id_retrying, is_ghost_agent, resume_lead, run_claude_bg, session_id_in, BgFailure, BgPurpose};
+use crate::session_registry::{load_leads, load_leads_from, load_members, load_members_from, register_member_in, update_leads_required, update_leads_required_at, with_leads_lock, LeadRecord, MemberRecord};
+use crate::timing::now_ms;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------------------------
@@ -243,6 +243,9 @@ fn mcp_server_command() -> String {
     std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "Claude Team Monitor".to_string())
 }
 
+/// stdio 방식 설정에 넣는 실행 번호 — 앱이 응답을 못 받은 실행이 만든 세션을 알아보는 데 쓴다(HTTP 방식은 토큰이 그 역할을 한다). 서버는 읽지 않는다.
+pub(crate) const LAUNCH_ID_ENV: &str = "CTM_LAUNCH_ID";
+
 /// buildMemberSpawnCliArgs(main.ts)와 동일.
 pub fn build_member_spawn_cli_args() -> Vec<String> {
     build_member_spawn_cli_args_with(None)
@@ -260,6 +263,7 @@ pub fn build_member_spawn_cli_args_with(token: Option<&str>) -> Vec<String> {
         None => serde_json::json!({
             "command": mcp_server_command(),
             "args": [crate::mcp_server::MCP_SERVER_FLAG],
+            "env": { LAUNCH_ID_ENV: uuid::Uuid::new_v4().to_string() },
         }),
     };
     let config = serde_json::json!({ "mcpServers": { MEMBER_SPAWN_MCP_SERVER_NAME: server } });
@@ -280,6 +284,7 @@ pub const SECRET_MODE_CLI_ARGS: [&str; 2] = ["--setting-sources", "project,local
 pub struct FreshLaunchArgs {
     secret: bool,
     resume_session_id: Option<String>,
+    name: Option<String>,
     /// HTTP MCP 토큰(앱 안의 HTTP 서버가 열려 있을 때만 발급)
     mcp_token: Option<String>,
 }
@@ -299,6 +304,12 @@ impl FreshLaunchArgs {
         self
     }
 
+    /// 세션 이름(session_name::launch_name이 정한 값). 없으면 claude가 제목을 자동으로 붙인다.
+    pub fn name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+
     // forkSessionAsLead(main.ts)의 "새 세션" 경로가 --resume <sessionId>를 덧붙이는 특수 케이스 —
     // A-1이 막는 건 "이미 stop된 세션을 이어가는" resumeLead 전용 조합이고, 여기는 leads.json에
     // 아직 레코드가 없는 완전히 새 claude 프로세스를 interactive 세션의 대화 이어받기로 띄우는
@@ -311,6 +322,10 @@ impl FreshLaunchArgs {
 
     pub fn into_flags(self) -> Vec<String> {
         let mut flags = vec!["--bg".to_string()];
+        if let Some(name) = self.name {
+            flags.push("--name".to_string());
+            flags.push(name);
+        }
         flags.extend(build_member_spawn_cli_args_with(self.mcp_token.as_deref()));
         if self.secret {
             flags.extend(SECRET_MODE_CLI_ARGS.iter().map(|s| s.to_string()));
@@ -345,17 +360,21 @@ fn migrate_members_lead_id(members: Vec<MemberRecord>, old_id: &str, new_id: &st
 
 type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
-type LaunchFn = dyn Fn(Vec<String>, String, String) -> BoxFuture<Option<String>> + Send + Sync;
+type FindSessionFn = dyn Fn(String) -> BoxFuture<Option<String>> + Send + Sync;
+type LaunchFn = dyn Fn(BgPurpose, Vec<String>, String, String) -> BoxFuture<Result<String, BgFailure>> + Send + Sync;
 
 /// 새 팀장 세션을 띄우는 경로(재시작·새로 시작·가져오기)가 바깥에 하는 일 — 실제 claude와 실제 파일 없이 실패 처리를 시험할 수 있게 떼어 냈다(resume.rs의 ResumePorts와 같은 방식).
 struct LaunchPorts {
     /// 지금 떠 있는 세션 목록. 조회 실패는 반드시 Err다(빈 목록으로 바꾸면 살아 있는 세션을 죽은 것으로 오해한다).
     fetch_agents: Box<dyn Fn() -> BoxFuture<Result<Vec<AgentEntry>, String>> + Send + Sync>,
+    /// 멈췄거나 원래 돌고 있지 않으면 true
     stop_session: Box<dyn Fn(String) -> BoxFuture<bool> + Send + Sync>,
     install_skill: Box<dyn Fn() + Send + Sync>,
-    /// (flags, prompt, cwd) → 새 세션의 짧은 id
+    /// (목적, flags, prompt, cwd) → 새 세션의 짧은 id
     launch: Box<LaunchFn>,
-    find_session_id: Box<dyn Fn(String) -> BoxFuture<Option<String>> + Send + Sync>,
+    find_session_id: Box<FindSessionFn>,
+    /// 데몬의 작업 기록에서 찾는 sessionId
+    job_session_id: fn(&str) -> Option<String>,
     leads_path: std::path::PathBuf,
     members_dir: std::path::PathBuf,
     requests_dir: std::path::PathBuf,
@@ -365,10 +384,11 @@ struct LaunchPorts {
 fn real_launch_ports() -> LaunchPorts {
     LaunchPorts {
         fetch_agents: Box::new(|| Box::pin(fetch_agents_typed_strict())),
-        stop_session: Box::new(|id| Box::pin(stop_session(id))),
+        stop_session: Box::new(|id| Box::pin(ensure_stopped(id))),
         install_skill: Box::new(install_team_lead_skill),
-        launch: Box::new(|flags, prompt, cwd| Box::pin(async move { run_claude_bg(flags, resolve_long_prompt(&prompt), cwd).await })),
+        launch: Box::new(|purpose, flags, prompt, cwd| Box::pin(async move { run_claude_bg(purpose, flags, resolve_long_prompt(&prompt), cwd).await })),
         find_session_id: Box::new(|id| Box::pin(async move { find_session_id_by_short_id_retrying(&id).await })),
+        job_session_id: crate::session_model::job_session_id,
         leads_path: crate::paths::leads_path(),
         members_dir: members_dir(),
         requests_dir: requests_dir(),
@@ -401,6 +421,18 @@ async fn record_launched_lead(ports: &LaunchPorts, record: LeadRecord) -> Result
     match saved {
         Ok(()) => Ok(()),
         Err(e) => Err(discard_unrecorded_session(ports, &new_id, &e.to_string()).await),
+    }
+}
+
+/// 재시작이 옛 세션을 실제로 멈춘 뒤에 실패했을 때 붙이는 안내. 멈춘 적이 없으면 빈 문자열.
+fn stopped_note(leads_path: &std::path::Path, internal_id: &str, session_id: &str, was_stopped: bool) -> String {
+    if !was_stopped {
+        return String::new();
+    }
+    if load_leads_from(leads_path).iter().any(|l| l.internal_id.as_deref() == Some(internal_id)) {
+        " 기존 세션은 이미 멈췄습니다. 대화는 남아 있으니, 이 팀장에게 메시지를 보내면 이전 대화로 이어집니다.".to_string()
+    } else {
+        format!(" 기존 세션은 이미 멈췄습니다. 대화는 남아 있지만 팀장 기록을 찾을 수 없으니, \"기존 세션 연결\"에서 세션 id {session_id}로 이어 주세요.")
     }
 }
 
@@ -439,7 +471,15 @@ async fn restart_lead_with(ports: &LaunchPorts, internal_id: String, instruction
             return RestartLeadOutcome::Failure { error: format!("지금 세션이 떠 있는지 확인하지 못해 재시작하지 않았습니다(기존 세션은 그대로입니다) — 잠시 후 다시 시도하세요. ({e})") };
         }
     };
-    let is_currently_live = agents.iter().any(|a| a.id.as_deref() == Some(current.id.as_str()));
+    let old_entry = agents.iter().find(|a| a.id.as_deref() == Some(current.id.as_str()));
+    let is_currently_live = old_entry.is_some();
+    // 프로세스 없는 유령 항목은 멈춘 것이 아니라 원래 멈춰 있던 것이다.
+    let was_running = old_entry.is_some_and(|a| !is_ghost_agent(a));
+    let old_session_id = if current.lacks_session_id() {
+        session_id_in(&agents, &current.id).or_else(|| (ports.job_session_id)(&current.id)).unwrap_or_default()
+    } else {
+        current.session_id.clone()
+    };
     if is_currently_live && !(ports.stop_session)(current.id.clone()).await {
         // 못 멈춘 채로 새 세션을 띄우면 같은 팀장이 둘이 되어 서로의 작업을 덮어쓴다 — 여기서 중단하고 알린다.
         log_critical(&format!("[restartLead] 팀장 {}의 기존 세션을 멈추지 못해 재시작을 중단합니다.", current.id));
@@ -448,11 +488,15 @@ async fn restart_lead_with(ports: &LaunchPorts, internal_id: String, instruction
 
     (ports.install_skill)();
     let (approved_members, approved_text) = approved_member_briefing(&current.target_dir, &current.approved_members);
-    let prompt = format!("/team-lead {instruction}\n\n{approved_text}{}{}", crate::app_skills::prompt_section(), crate::side_panel::prompt_section());
+    let secret = current.secret.unwrap_or(false);
+    let others: Vec<AgentEntry> = agents.into_iter().filter(|a| a.id.as_deref() != Some(current.id.as_str())).collect();
+    let name = crate::session_name::launch_name(current.label.as_deref(), secret, Some(&internal_id), &others, &load_leads_from(&ports.leads_path));
+    let intro = crate::session_name::intro_line(current.label.as_deref());
+    let prompt = format!("/team-lead {instruction}\n\n{approved_text}{intro}{}{}", crate::app_skills::prompt_section(), crate::side_panel::prompt_section());
 
     // 재시작은 완전히 새 세션(--resume이 아님)이라 SECRET_MODE_CLI_ARGS도 이 시점에 다시 실어야
     // 한다(resumeLead와 정반대 요구사항, A-1 참고).
-    let launch_args = FreshLaunchArgs::new().secret(current.secret.unwrap_or(false));
+    let launch_args = FreshLaunchArgs::new().secret(secret).name(name);
     let mcp_token = launch_args.mcp_token();
     let mut flags = launch_args.into_flags();
     // 새 세션이라 저장된 옵션이 없다 — 지금 쓰던 모델을 이어받게 한다(안 하면 기본 모델로 돌아간다).
@@ -460,13 +504,17 @@ async fn restart_lead_with(ports: &LaunchPorts, internal_id: String, instruction
     if let Some(model) = crate::session_model::read_model(&current.id).or_else(|| Some(app_model.to_string()).filter(|m| m != "default")) {
         flags.splice(1..1, ["--model".to_string(), model]);
     }
-    let Some(new_id) = (ports.launch)(flags, prompt, current.target_dir.clone()).await else {
-        return RestartLeadOutcome::Failure {
-            error: format!(
-                "claude --bg가 {}초 안에 새 세션 시작을 확인해주지 못했습니다(타임아웃 또는 \"backgrounded\" 표시를 못 찾음). claude CLI 로그인/설치 상태를 확인해보세요 — 자세한 로그는 앱 콘솔에 남습니다.",
-                RUN_CLAUDE_TIMEOUT_MS / 1000
-            ),
-        };
+    let new_id = match (ports.launch)(BgPurpose::Fresh, flags, prompt, current.target_dir.clone()).await {
+        Ok(id) => id,
+        Err(failure) => {
+            return RestartLeadOutcome::Failure {
+                error: format!(
+                    "{} claude CLI 로그인/설치 상태를 확인해보세요 — 자세한 원인은 앱 로그(app.log)에 남습니다.{}",
+                    failure.describe(),
+                    stopped_note(&ports.leads_path, &internal_id, &old_session_id, was_running)
+                ),
+            }
+        }
     };
     let new_session_id = (ports.find_session_id)(new_id.clone()).await.unwrap_or_else(|| new_id.clone());
     if let Some(t) = &mcp_token {
@@ -476,7 +524,6 @@ async fn restart_lead_with(ports: &LaunchPorts, internal_id: String, instruction
     let replaced = update_leads_required_at(&ports.leads_path, |leads| {
         let rec = leads.iter_mut().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str()))?;
         let old_id = rec.id.clone();
-        let old_session_id = rec.session_id.clone();
         rec.id = new_id.clone();
         rec.session_id = new_session_id.clone();
         rec.launched_at = now_ms();
@@ -491,13 +538,16 @@ async fn restart_lead_with(ports: &LaunchPorts, internal_id: String, instruction
         // 재시작은 완전히 새 세션(새 sessionId)이라 예전 대화 주제가 더 이상 안 맞는다 — 안 지우면
         // 히스토리 탭에 재시작 이전 대화의 주제가 그대로 남아 보인다.
         rec.ai_title = None;
-        Some((old_id, old_session_id))
+        Some(old_id)
     })
     .await;
-    let (old_id, old_session_id) = match replaced {
+    let old_id = match replaced {
         Ok(r) => r,
         // 기록은 옛 세션을 그대로 가리킨다(이어하기로 돌아갈 수 있다).
-        Err(e) => return RestartLeadOutcome::Failure { error: discard_unrecorded_session(ports, &new_id, &e.to_string()).await },
+        Err(e) => {
+            let error = discard_unrecorded_session(ports, &new_id, &e.to_string()).await;
+            return RestartLeadOutcome::Failure { error: error + &stopped_note(&ports.leads_path, &internal_id, &old_session_id, was_running) };
+        }
     };
     // 새 세션이 sessionId를 덮어썼으니, 예전 세션의 대화 기록을 자동 수집(보고서·PR 링크)·스크립트 패널이 계속 볼 수 있게 이전 id를 기억해 둔다.
     crate::session_history::remember_replaced_session_at(&ports.history_path, &internal_id, &old_session_id, &new_session_id);
@@ -509,7 +559,8 @@ async fn restart_lead_with(ports: &LaunchPorts, internal_id: String, instruction
     // id로 같이 옮겨쓴다.
     let target_members: Vec<MemberRecord> = load_members_from(&ports.members_dir).into_iter().filter(|m| m.lead_id == old_id).collect();
     for m in migrate_members_lead_id(target_members, &old_id, &new_id) {
-        register_member_in(&ports.members_dir, &m);
+        // 실패하면 로그에 남는다. 새 세션은 이미 떠 있으므로 재시작 자체는 계속한다.
+        let _ = register_member_in(&ports.members_dir, &m);
     }
     // 아직 결정하지 않은 승인 요청도 옛 id를 들고 있다 — 옮기지 않으면 승인할 때 팀장을 못 찾는다.
     crate::member_requests::migrate_pending_requests_lead_id_in(&ports.requests_dir, &old_id, &new_id);
@@ -574,7 +625,7 @@ pub async fn end_lead_work(internal_id: String) -> EndLeadWorkOutcome {
             Some(sid) => load_members().into_iter().find(|x| x.session_id.as_deref() == Some(sid.as_str())).unwrap_or(m),
             None => m,
         };
-        let stopped = stop_session(current.member_id.clone()).await;
+        let stopped = ensure_stopped(current.member_id.clone()).await;
         if !stopped {
             // 못 멈춘 팀원은 아직 살아 있다 — 등록 파일까지 지우면 화면에서 사라져 아무도 관리하지 못하는 채로 계속 돈다. 등록을 남겨 다시 정리할 수 있게 한다.
             member_failures.push(current.member_id.clone());
@@ -586,10 +637,7 @@ pub async fn end_lead_work(internal_id: String) -> EndLeadWorkOutcome {
     // 팀원 정리 루프가 도는 동안 팀장 자신의 짧은 id도 바뀌었을 수 있다 — internalId로 최신
     // 레코드를 다시 찾아서 정지한다(resumeLead/restartLead와 같은 이유).
     let current_lead_id = load_leads().into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str())).map(|l| l.id).unwrap_or(lead.id);
-    let mut lead_stopped = stop_session(current_lead_id.clone()).await;
-    if !lead_stopped {
-        lead_stopped = stop_session(current_lead_id.clone()).await;
-    }
+    let lead_stopped = ensure_stopped(current_lead_id.clone()).await;
     // computeOfflineLeads(live_rows.rs)는 agents 스냅샷에 한 번 안 잡힌 것만으로 바로 오프라인
     // 확정하지 않고 LEAD_OFFLINE_GRACE_MS(stop→resume 재기동 오판 방지용, 3분 이상)를 기다린다 —
     // 근데 지금은 사용자가 "작업 종료"를 직접 눌러서 확실하게 정지시킨 것이라 재기동 오판 걱정이
@@ -608,10 +656,7 @@ pub async fn end_lead_work(internal_id: String) -> EndLeadWorkOutcome {
 /// 이후 메시지를 보내면 다시 이어진다. endLeadWork의 마지막 단계와 같은 재시도·오프라인 표시 규칙을 쓴다.
 pub async fn emergency_stop_lead(internal_id: String) -> bool {
     let Some(lead) = load_leads().into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str())) else { return false };
-    let mut stopped = stop_session(lead.id.clone()).await;
-    if !stopped {
-        stopped = stop_session(lead.id.clone()).await;
-    }
+    let stopped = ensure_stopped(lead.id.clone()).await;
     if stopped {
         board_state().lock().unwrap_or_else(|e| e.into_inner()).lead_first_miss_at.insert(lead.id.clone(), 0);
         // 직전 resume의 생존 확인·백그라운드 복구가 이 중지를 크래시로 오판해 같은 메시지로 다시 띄우지 않게 표시해 둔다.
@@ -682,7 +727,7 @@ pub async fn cleanup_leads_stuck_on_startup_dialog(live_lead_rows: &[SessionRow]
         log_critical(&format!(
             "[cleanup_leads_stuck_on_startup_dialog] 팀장 {id}가 워크스페이스 신뢰 승인 다이얼로그에 멈춰있어 정리합니다 — 그 디렉토리에서 터미널로 claude를 한 번 실행해 승인해야 합니다."
         ));
-        stop_session(id.clone()).await;
+        ensure_stopped(id.clone()).await;
         board_state().lock().unwrap_or_else(|e| e.into_inner()).lead_first_miss_at.insert(id.clone(), 0);
     }
     let warning_for = |target_dir: &str| -> String {
@@ -736,39 +781,51 @@ async fn launch_team_lead_with(ports: &LaunchPorts, target_dir: String, instruct
     }
     (ports.install_skill)();
     let (approved_members, approved_text) = approved_member_briefing(&target_dir, &[]);
-    let prompt = format!("/team-lead {instruction}\n\n{approved_text}{}{}", crate::app_skills::prompt_section(), crate::side_panel::prompt_section());
+    let trimmed_label = label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    let intro = crate::session_name::intro_line(trimmed_label.as_deref());
+    let prompt = format!("/team-lead {instruction}\n\n{approved_text}{intro}{}{}", crate::app_skills::prompt_section(), crate::side_panel::prompt_section());
+    // 겹치는 이름이 있는지 확인하지 못하면 이름을 주지 않는다(list_leads로는 찾을 수 있다).
+    let name = match trimmed_label.as_deref().filter(|_| !secret) {
+        Some(l) => match (ports.fetch_agents)().await {
+            Ok(agents) => crate::session_name::launch_name(Some(l), secret, None, &agents, &load_leads_from(&ports.leads_path)),
+            Err(_) => None,
+        },
+        None => None,
+    };
 
-    let launch_args = FreshLaunchArgs::new().secret(secret);
+    let launch_args = FreshLaunchArgs::new().secret(secret).name(name);
     let mcp_token = launch_args.mcp_token();
     let mut flags = launch_args.into_flags();
     let lead_model = crate::settings::load_settings().lead_model;
     if lead_model != "default" {
         flags.splice(1..1, ["--model".to_string(), lead_model.to_string()]);
     }
-    let Some(id) = (ports.launch)(flags, prompt, target_dir.clone()).await else {
-        if !readiness.ready {
-            crate::live_rows::record_failed_launch_dir(&target_dir);
+    let launched = (ports.launch)(BgPurpose::Fresh, flags, prompt, target_dir.clone()).await;
+    let id = match launched {
+        Ok(id) => id,
+        Err(failure) => {
+            if !readiness.ready {
+                crate::live_rows::record_failed_launch_dir(&target_dir);
+                return LaunchTeamLeadOutcome::Failure {
+                    error: format!(
+                        "팀장 세션 시작에 실패했습니다 — \"{target_dir}\"에서 {} 이게 원인일 수 있습니다. 그 디렉토리에서 터미널로 claude를 한 번 실행해 승인창을 눌러준 뒤 다시 시도해보세요.",
+                        readiness.reason.as_deref().unwrap_or("")
+                    ),
+                };
+            }
             return LaunchTeamLeadOutcome::Failure {
                 error: format!(
-                    "팀장 세션 시작에 실패했습니다 — \"{target_dir}\"에서 {} 이게 원인일 수 있습니다. 그 디렉토리에서 터미널로 claude를 한 번 실행해 승인창을 눌러준 뒤 다시 시도해보세요.",
-                    readiness.reason.as_deref().unwrap_or("")
+                    "{} 터미널을 직접 열어 claude --version, claude --bg가 정상 동작하는지 확인해보세요(CLI 미설치·PATH 문제·로그인 만료가 흔한 원인입니다). 자세한 원인은 앱 로그(app.log)에 남습니다.",
+                    failure.describe()
                 ),
             };
         }
-        return LaunchTeamLeadOutcome::Failure {
-            error: format!(
-                "claude --bg가 {}초 안에 새 세션 시작을 확인해주지 못했습니다(타임아웃 또는 \"backgrounded\" 표시를 못 찾음) — 터미널을 직접 열어 claude --version, claude --bg가 정상 동작하는지 확인해보세요(CLI 미설치·PATH 문제·로그인 만료가 흔한 원인입니다).",
-                RUN_CLAUDE_TIMEOUT_MS / 1000
-            ),
-        };
     };
 
     let session_id = (ports.find_session_id)(id.clone()).await.unwrap_or_else(|| id.clone());
     if let Some(t) = &mcp_token {
         crate::mcp_http::bind_token(t, &session_id);
     }
-    let trimmed_label = label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
-
     let record = LeadRecord {
         id: id.clone(),
         session_id,
@@ -846,8 +903,12 @@ pub async fn adopt_lead_command(short_id: String) -> Result<Option<String>, Stri
 
 /// forkSessionAsLead(main.ts)와 동일.
 pub async fn fork_session_as_lead(session_id: String, cwd: String) -> Result<Option<String>, String> {
-    install_team_lead_skill();
-    let leads = load_leads();
+    fork_session_as_lead_with(&real_launch_ports(), session_id, cwd).await
+}
+
+async fn fork_session_as_lead_with(ports: &LaunchPorts, session_id: String, cwd: String) -> Result<Option<String>, String> {
+    (ports.install_skill)();
+    let leads = load_leads_from(&ports.leads_path);
     // 이 sessionId가 이미 이 앱이 추적 중인 레코드라면 새 레코드를 또 만들지 말고 resumeLead로
     // 그 레코드를 그대로 이어서 깨운다 — 안 그러면 같은 세션을 가리키는 레코드가 leads.json에
     // 두 개 생겨서 internalId 기반의 큐/알림이 서로 다른 레코드로 갈라진다.
@@ -861,14 +922,16 @@ pub async fn fork_session_as_lead(session_id: String, cwd: String) -> Result<Opt
     let launch_args = FreshLaunchArgs::new().resume_session_id(session_id);
     let mcp_token = launch_args.mcp_token();
     let flags = launch_args.into_flags();
-    let launched = run_claude_bg(
+    // 원본이 살아 있으면 복사본이 생기는 것이 이 기능의 목적이다.
+    let launched = (ports.launch)(
+        BgPurpose::Fork,
         flags,
         "지금 이 대화를 Claude Team Monitor로 가져왔습니다(별도 복사본, 원본 세션과는 별개). 계속 진행하세요.".to_string(),
         cwd.clone(),
     )
     .await;
-    let Some(id) = launched else { return Ok(None) };
-    let new_session_id = find_session_id_by_short_id_retrying(&id).await.unwrap_or_else(|| id.clone());
+    let id = launched.map_err(|f| f.describe())?;
+    let new_session_id = (ports.find_session_id)(id.clone()).await.unwrap_or_else(|| id.clone());
     if let Some(t) = &mcp_token {
         crate::mcp_http::bind_token(t, &new_session_id);
     }
@@ -892,7 +955,7 @@ pub async fn fork_session_as_lead(session_id: String, cwd: String) -> Result<Opt
         secret: None,
         startup_warning: None,
     };
-    record_launched_lead(&real_launch_ports(), record).await?;
+    record_launched_lead(ports, record).await?;
 
     Ok(Some(id))
 }
@@ -937,25 +1000,29 @@ pub async fn launch_member(
     if normalized_model == "default" {
         normalized_model = crate::settings::load_settings().member_model;
     }
-    let mut flags = vec!["--bg".to_string()];
+    // 고유한 이름 — 응답을 못 받아도 이 세션을 알아볼 수 있고, 팀장이 이 이름으로 메시지를 보낼 수 있다.
+    let send_name = crate::session_name::new_member_name();
+    // 팀원이 뜨는 동안 팀장이 재시작하면 짧은 id가 바뀐다.
+    let lead_internal_id = load_leads().into_iter().find(|l| l.id == lead_id).and_then(|l| l.internal_id);
+    let mut flags = vec!["--bg".to_string(), "--name".to_string(), send_name.clone()];
     if normalized_model != "default" {
         flags.push("--model".to_string());
         flags.push(normalized_model.to_string());
     }
-    let Some(id) = run_claude_bg(flags, resolve_long_prompt(&prompt), target_dir.clone()).await else {
-        return Ok(None);
-    };
+    let id = run_claude_bg(BgPurpose::Fresh, flags, resolve_long_prompt(&prompt), target_dir.clone())
+        .await
+        .map_err(|f| format!("{} claude --version, claude --bg가 정상 동작하는지 터미널에서 확인해보세요(CLI 미설치·PATH 문제·로그인 만료가 흔한 원인입니다).", f.describe()))?;
 
     // 알림 메시지는 register_member가 role을 소비(move)하기 전에 먼저 조립한다 — main.ts의
     // launchMember(main.ts:2432)와 동일한 문구.
     let role_suffix = if role.is_empty() { String::new() } else { format!(", 역할: {role}") };
     let notice_message = format!(
-        "[알림] 사용자가 직접 팀원을 추가했습니다 — 이름: {label}, 디렉토리: {target_dir}{role_suffix}, 사전 지시(참고용): \"{instruction}\", 세션 id: {id}. \
+        "[알림] 사용자가 직접 팀원을 추가했습니다 — 이름: {label}, 디렉토리: {target_dir}{role_suffix}, 사전 지시(참고용): \"{instruction}\", 세션 id: {id}, SendMessage 이름: {send_name}. \
 이 팀원은 이미 팀원 공통 브리핑(백그라운드 세션 유의사항)을 전달받은 상태이며, 지금 준비 완료 응답만 남기고 대기 중이니, 필요하면 관리 대상에 추가하고 실제 \
 작업을 시작하라는 메시지를 직접 보내라(stop→resume). 완료되면 확인해서 최종 보고에 포함시켜라."
     );
 
-    register_member(&MemberRecord {
+    let mut record = MemberRecord {
         member_id: id.clone(),
         lead_id: lead_id.clone(),
         created_at: now_ms(),
@@ -963,7 +1030,23 @@ pub async fn launch_member(
         label: Some(label.trim().to_string()),
         session_id: None,
         secret: None,
-    });
+    };
+    let registered = tokio::task::spawn_blocking(move || {
+        crate::session_registry::with_latest_lead_id(&crate::paths::leads_path(), lead_internal_id.as_deref(), &lead_id, |latest| {
+            record.lead_id = latest.to_string();
+            register_member_in(&members_dir(), &record).map(|()| latest.to_string())
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let lead_id = match registered {
+        Ok(latest) => latest,
+        Err(e) => {
+            // 등록되지 않은 팀원은 화면에 안 보이고 팀장도 모른다 — 아직 대기만 하는 세션이라 정리하고 실패로 알린다.
+            let cleanup = if ensure_stopped(id.clone()).await { "방금 띄운 세션은 정리했습니다.".to_string() } else { format!("방금 띄운 세션({id})을 정리하지 못했으니 세션 정리 탭에서 종료해 주세요.") };
+            return Err(format!("팀원을 등록하지 못했습니다 — {e} {cleanup}"));
+        }
+    };
 
     // 팀장이 스스로 띄운 게 아니라서 알려주지 않으면 이 팀원의 존재도 결과도 영원히 모른다 — 다만
     // 팀장이 지금 다른 작업으로 busy일 수 있어서 즉시 stop→resume으로 끼어들지 않고 큐에 쌓아둔다
@@ -1222,13 +1305,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("claude_team_monitor_test_members_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp members dir 생성 실패");
 
-        register_member_in(&dir, &member("m1", "old-lead"));
-        register_member_in(&dir, &member("m2", "old-lead"));
-        register_member_in(&dir, &member("m3", "other-lead"));
+        register_member_in(&dir, &member("m1", "old-lead")).unwrap();
+        register_member_in(&dir, &member("m2", "old-lead")).unwrap();
+        register_member_in(&dir, &member("m3", "other-lead")).unwrap();
 
         let target_members: Vec<MemberRecord> = load_members_from(&dir).into_iter().filter(|m| m.lead_id == "old-lead").collect();
         for m in migrate_members_lead_id(target_members, "old-lead", "new-lead") {
-            register_member_in(&dir, &m);
+            register_member_in(&dir, &m).unwrap();
         }
 
         let after = load_members_from(&dir);
@@ -1355,11 +1438,14 @@ mod tests {
     // 재시작·새로 시작의 실패 처리 — 실제 claude 대신 가짜 포트, 실제 파일 대신 임시 폴더를 쓴다.
     // ------------------------------------------------------------------------------------
 
+    type Launches = std::sync::Arc<std::sync::Mutex<Vec<(BgPurpose, Vec<String>)>>>;
+
     struct LaunchFixture {
         root: std::path::PathBuf,
         ports: LaunchPorts,
         stopped: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        launches: Launches,
     }
 
     impl Drop for LaunchFixture {
@@ -1376,7 +1462,8 @@ mod tests {
         }
         let stopped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (stop_log, prompt_log, root_for_launch) = (stopped.clone(), prompts.clone(), root.clone());
+        let launches = Launches::default();
+        let (stop_log, prompt_log, launch_log, root_for_launch) = (stopped.clone(), prompts.clone(), launches.clone(), root.clone());
         let ports = LaunchPorts {
             fetch_agents: Box::new(move || {
                 let r = agents.clone();
@@ -1387,18 +1474,20 @@ mod tests {
                 Box::pin(async { true })
             }),
             install_skill: Box::new(|| {}),
-            launch: Box::new(move |_, prompt, _| {
+            launch: Box::new(move |purpose, flags, prompt, _| {
+                launch_log.lock().unwrap().push((purpose, flags));
                 prompt_log.lock().unwrap().push(prompt);
                 during_launch(&root_for_launch);
-                Box::pin(async { Some("new-id".to_string()) })
+                Box::pin(async { Ok("new-id".to_string()) })
             }),
             find_session_id: Box::new(|_| Box::pin(async { Some("new-session".to_string()) })),
+            job_session_id: |_| None,
             leads_path: root.join("leads.json"),
             members_dir: root.join("members"),
             requests_dir: root.join("requests"),
             history_path: root.join("history.json"),
         };
-        LaunchFixture { root, ports, stopped, prompts }
+        LaunchFixture { root, ports, stopped, prompts, launches }
     }
 
     impl LaunchFixture {
@@ -1407,6 +1496,16 @@ mod tests {
             l.target_dir = self.root.join("work").to_string_lossy().to_string();
             l.approved_members = vec!["C:/team/asked".to_string()];
             save_leads_to(&self.ports.leads_path, &[l]).unwrap();
+        }
+        fn edit_lead(&self, change: impl Fn(&mut LeadRecord)) {
+            let mut l = self.lead();
+            change(&mut l);
+            save_leads_to(&self.ports.leads_path, &[l]).unwrap();
+        }
+        fn launched_name(&self) -> Option<String> {
+            let launches = self.launches.lock().unwrap();
+            let flags = &launches[0].1;
+            flags.iter().position(|x| x == "--name").map(|i| flags[i + 1].clone())
         }
         fn lead(&self) -> LeadRecord {
             load_leads_from(&self.ports.leads_path).remove(0)
@@ -1437,7 +1536,7 @@ mod tests {
     async fn restart_moves_the_record_members_requests_and_history_to_the_new_session() {
         let f = launch_fixture("ok", Ok(vec![live_agent("old-id")]), |_| {});
         f.save_lead();
-        register_member_in(&f.ports.members_dir, &member("m1", "old-id"));
+        register_member_in(&f.ports.members_dir, &member("m1", "old-id")).unwrap();
         std::fs::write(
             f.ports.requests_dir.join("req-1.json"),
             serde_json::json!({ "id": "req-1", "teamLeadId": "old-id", "requestedDir": "C:/x", "reason": "r", "status": "pending", "createdAt": 1 }).to_string(),
@@ -1471,6 +1570,97 @@ mod tests {
         let out = restart_lead_with(&f.ports, "internal-a".to_string(), "다시".to_string()).await;
         assert!(matches!(&out, RestartLeadOutcome::Failure { .. }), "{out:?}");
         assert_eq!(*f.stopped.lock().unwrap(), vec!["new-id".to_string()]);
+    }
+
+    async fn restart_error(f: &LaunchFixture) -> String {
+        match restart_lead_with(&f.ports, "internal-a".to_string(), "다시".to_string()).await {
+            RestartLeadOutcome::Failure { error } => error,
+            other => panic!("실패해야 한다: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_restart_says_whether_the_old_session_was_stopped() {
+        // 떠 있던 세션을 멈춘 뒤 새 세션이 안 떴다
+        let mut f = launch_fixture("note", Ok(vec![live_agent("old-id")]), |_| {});
+        f.ports.launch = Box::new(|_, _, _, _| Box::pin(async { Err(BgFailure::Exited(Some(1))) }));
+        f.save_lead();
+        let error = restart_error(&f).await;
+        assert!(error.contains("종료 코드 1") && !error.contains("초 안에"), "바로 실패한 것을 시간 초과라고 하지 않는다: {error}");
+        assert!(error.contains("이미 멈췄습니다") && error.contains("메시지를 보내면"), "{error}");
+        // 원래 안 떠 있었다 / 프로세스 없는 유령이었다 → 멈췄다고 말하지 않는다
+        let ghost = AgentEntry { pid: None, status: None, state: Some("blocked".to_string()), ..live_agent("old-id") };
+        for agents in [vec![], vec![ghost]] {
+            let mut f = launch_fixture("note2", Ok(agents), |_| {});
+            f.ports.launch = Box::new(|_, _, _, _| Box::pin(async { Err(BgFailure::TimedOut) }));
+            f.save_lead();
+            let error = restart_error(&f).await;
+            assert!(!error.contains("멈췄습니다"), "{error}");
+        }
+        // 새 세션은 떴지만 저장하지 못했고 기록도 못 읽는다 → 세션 id로 잇는 방법을 알린다
+        let f = launch_fixture("note3", Ok(vec![live_agent("old-id")]), break_leads_file);
+        f.save_lead();
+        let error = restart_error(&f).await;
+        assert!(error.contains("이미 멈췄습니다") && error.contains("old-session"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_short_id_never_enters_the_session_history() {
+        let f = launch_fixture("short", Ok(vec![live_agent("old-id")]), |_| {});
+        f.save_lead();
+        f.edit_lead(|l| l.session_id = "old-id".to_string());
+        restart_lead_with(&f.ports, "internal-a".to_string(), "다시".to_string()).await;
+        assert_eq!(crate::session_history::previous_session_ids_at(&f.ports.history_path, "internal-a"), vec!["old-session".to_string()]);
+        // 진짜 값을 끝내 모르면 아무것도 넣지 않는다
+        let f = launch_fixture("short2", Ok(vec![]), |_| {});
+        f.save_lead();
+        f.edit_lead(|l| l.session_id = "old-id".to_string());
+        restart_lead_with(&f.ports, "internal-a".to_string(), "다시".to_string()).await;
+        assert!(crate::session_history::previous_session_ids_at(&f.ports.history_path, "internal-a").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_label_becomes_the_session_name_on_restart_and_launch() {
+        let f = launch_fixture("name", Ok(vec![live_agent("old-id")]), |_| {});
+        f.save_lead();
+        f.edit_lead(|l| l.label = Some("--결제 [v2]".to_string()));
+        restart_lead_with(&f.ports, "internal-a".to_string(), "다시".to_string()).await;
+        assert_eq!(f.launched_name().as_deref(), Some("결제 (v2)"));
+        assert_eq!(f.lead().label.as_deref(), Some("--결제 [v2]"), "이름표 원문은 그대로");
+        let prompt = f.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("\"--결제 [v2]\""), "{prompt}");
+        assert!(prompt.find("사전 승인된 팀원") < prompt.find("붙인 이름표"), "화면이 숨기는 부분 뒤에 있어야 한다");
+
+        let f = launch_fixture("name2", Ok(vec![]), |_| {});
+        let dir = f.root.join("work").to_string_lossy().to_string();
+        launch_team_lead_with(&f.ports, dir, "시작".to_string(), Some(" 앱 팀장 ".to_string()), false).await;
+        assert_eq!(f.launched_name().as_deref(), Some("앱 팀장"));
+        assert_eq!(f.launches.lock().unwrap()[0].0, BgPurpose::Fresh);
+    }
+
+    #[tokio::test]
+    async fn secret_unlabeled_and_unverifiable_launches_get_no_session_name() {
+        for (label, secret, agents) in [
+            (Some("비밀"), true, Ok(vec![])),
+            (None, false, Ok(vec![])),
+            (Some("앱"), false, Err("조회 실패".to_string())),
+        ] {
+            let f = launch_fixture("noname", agents, |_| {});
+            let dir = f.root.join("work").to_string_lossy().to_string();
+            launch_team_lead_with(&f.ports, dir, "시작".to_string(), label.map(str::to_string), secret).await;
+            assert_eq!(f.launched_name(), None, "{label:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn importing_a_running_conversation_accepts_the_copy_and_never_names_it() {
+        let f = launch_fixture("fork", Ok(vec![]), |_| {});
+        let dir = f.root.join("work").to_string_lossy().to_string();
+        let out = fork_session_as_lead_with(&f.ports, "11111111-2222-3333-4444-555555555555".to_string(), dir).await;
+        assert!(matches!(&out, Ok(Some(id)) if id == "new-id"), "{out:?}");
+        assert_eq!(f.launches.lock().unwrap()[0].0, BgPurpose::Fork);
+        assert_eq!(f.launched_name(), None);
+        assert_eq!(f.lead().id, "new-id");
     }
 
     #[tokio::test]

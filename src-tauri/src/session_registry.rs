@@ -26,7 +26,7 @@ pub struct LeadRecord {
     pub label: Option<String>,
     // claude가 자동 생성한 세션 주제 — main.ts는 한 번 찾으면 leads.json에 캐싱해서 다음부터는
     // 세션 파일을 다시 안 읽는다. 이번 포팅은 읽기 전용이라(leads.json 쓰기 경로 없음) 그 캐싱
-    // 백필은 아직 안 하고, 폴링마다 transcript::session_ai_title로 찾는다(파일에 늘어난 부분만
+    // 백필은 아직 안 하고, 폴링마다 transcript::session_topic으로 찾는다(파일에 늘어난 부분만
     // 읽는다) — leads.json에 이미 캐싱돼 있으면(Electron 시절 등) 그 값을 우선 쓴다.
     #[serde(rename = "aiTitle", default, skip_serializing_if = "Option::is_none")]
     pub ai_title: Option<String>,
@@ -42,6 +42,13 @@ pub struct LeadRecord {
     // (main.ts의 LeadRecord.startupWarning과 동일).
     #[serde(rename = "startupWarning", default, skip_serializing_if = "Option::is_none")]
     pub startup_warning: Option<String>,
+}
+
+impl LeadRecord {
+    /// 시작할 때 sessionId를 찾지 못해 비어 있거나 짧은 id가 대신 들어 있는 상태.
+    pub(crate) fn lacks_session_id(&self) -> bool {
+        self.session_id.is_empty() || self.session_id == self.id
+    }
 }
 
 // 서브청크 γ(TAURI_NOTICE_QUEUE_DESIGN.md §2)부터 이 앱이 직접 팀원 등록 파일을 쓰기 시작해서
@@ -444,21 +451,49 @@ pub fn load_members_from(dir: &Path) -> Vec<MemberRecord> {
 // registerMember(main.ts)와 동일 — memberId.json 파일 하나로 팀원 하나를 등록/갱신한다. memberId가
 // 파일 경로에 직접 쓰이므로 is_safe_id로 한 번 더 막는다(main.ts 주석과 동일한 이중 방어 이유 —
 // 지금 있는 호출부는 전부 이미 안전한 memberId만 넘기지만, 이 함수 자체도 방어선을 이중화해둔다).
-pub fn register_member(member: &MemberRecord) {
-    register_member_in(&members_dir(), member);
+/// Err면 등록되지 않은 것이다 — 호출부는 성공으로 알리면 안 된다(로그는 여기서 남긴다).
+pub fn register_member(member: &MemberRecord) -> Result<(), String> {
+    register_member_in(&members_dir(), member)
 }
 
-pub fn register_member_in(dir: &Path, member: &MemberRecord) {
-    if !is_safe_id(&member.member_id) {
-        eprintln!(
-            "[register_member] memberId 형식이 안전하지 않아 등록을 거부합니다: {:?}",
-            member.member_id
-        );
-        return;
+pub fn register_member_in(dir: &Path, member: &MemberRecord) -> Result<(), String> {
+    let saved = write_member_file(dir, &member.member_id, member);
+    if let Err(e) = &saved {
+        crate::logging::log_critical(&format!("[register_member] 팀원 {}(팀장 {}) 등록을 저장하지 못했습니다: {e}", member.member_id, member.lead_id));
     }
-    if let Err(e) = write_json_file_atomic(&dir.join(format!("{}.json", member.member_id)), member) {
-        eprintln!("[register_member] 팀원 등록 파일 저장 실패: {e}");
+    saved
+}
+
+const MEMBER_SAVE_RETRY_DELAYS_MS: [u64; 2] = [100, 300];
+
+/// 백신·OneDrive가 잠깐 잡은 경우가 많아 짧게 다시 시도한다.
+pub(crate) fn write_member_file<T: Serialize>(dir: &Path, member_id: &str, record: &T) -> Result<(), String> {
+    if !is_safe_id(member_id) {
+        return Err(format!("memberId 형식이 안전하지 않습니다: {member_id:?}"));
     }
+    let path = dir.join(format!("{member_id}.json"));
+    let mut saved = write_json_file_atomic(&path, record);
+    for delay in MEMBER_SAVE_RETRY_DELAYS_MS {
+        if saved.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        saved = write_json_file_atomic(&path, record);
+    }
+    saved.map_err(|e| e.to_string())
+}
+
+/// 팀원을 "지금의" 팀장 id로 등록한다. 팀원이 뜨는 동안(최대 45초) 팀장이 재시작하면 짧은 id가 바뀌므로, 등록 직전에 internalId로 다시 찾는다.
+/// leads.json 잠금을 쥔 채 읽고 등록한다 — 재시작은 leads.json을 먼저 바꾼 뒤 옛 id의 팀원을 옮기므로, 어느 쪽이 먼저든 이 팀원은 새 id로 남는다.
+/// `write`는 최신 팀장 id를 받아 등록한다. 팀장 기록이 없거나 읽지 못하면 `known_lead_id`를 그대로 쓴다.
+pub(crate) fn with_latest_lead_id<R>(leads_file: &Path, internal_id: Option<&str>, known_lead_id: &str, write: impl FnOnce(&str) -> R) -> R {
+    let _file_lock = crate::json_file::lock_file_for(leads_file);
+    let latest = internal_id.filter(|i| !i.is_empty()).and_then(|internal| {
+        let leads: Vec<serde_json::Value> = serde_json::from_str(&crate::json_file::read_json_text_guarded(leads_file)?).ok()?;
+        let lead = leads.iter().find(|l| l.get("internalId").and_then(|v| v.as_str()) == Some(internal))?;
+        lead.get("id").and_then(|v| v.as_str()).map(str::to_string)
+    });
+    write(latest.as_deref().unwrap_or(known_lead_id))
 }
 
 // guessProbableLeadId(main.ts)와 동일 — 등록은 안 됐지만 그 팀장의 승인된 디렉토리에서 그 팀장이
@@ -588,8 +623,8 @@ pub async fn register_probable_member_command(agent_id: String, lead_id: String)
         label: None,
         session_id: Some(agent.session_id.clone()),
         secret: None,
-    });
-    true
+    })
+    .is_ok()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1006,6 +1041,32 @@ mod tests {
         .await;
         assert_eq!(ok, Ok("done"));
         assert_eq!(update_leads_required_at(&path, |_| None::<()>).await, Err(LeadsUpdateError::NotFound));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_member_follows_its_lead_to_the_id_it_has_at_registration_time() {
+        let dir = std::env::temp_dir().join(format!("ctm-latest-lead-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leads = dir.join("leads.json");
+        std::fs::write(&leads, r#"[{"id":"new-id","internalId":"int-1"},{"id":"x","internalId":"int-2"}]"#).unwrap();
+        let ask = |internal: Option<&str>| with_latest_lead_id(&leads, internal, "old-id", str::to_string);
+        assert_eq!(ask(Some("int-1")), "new-id");
+        assert_eq!(ask(Some("gone")), "old-id");
+        assert_eq!(ask(None), "old-id");
+        std::fs::remove_file(&leads).unwrap();
+        assert_eq!(ask(Some("int-1")), "old-id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_saved_is_reported() {
+        let dir = std::env::temp_dir().join(format!("ctm-member-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("m1.json").join("x")).unwrap();
+        let member = MemberRecord { member_id: "m1".into(), lead_id: "l".into(), created_at: 1, role: None, label: None, session_id: None, secret: None };
+        assert!(register_member_in(&dir, &member).is_err());
+        assert!(register_member_in(&dir, &MemberRecord { member_id: "../m".into(), ..member.clone() }).is_err());
+        assert!(register_member_in(&dir, &MemberRecord { member_id: "m2".into(), ..member }).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

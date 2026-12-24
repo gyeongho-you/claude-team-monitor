@@ -20,9 +20,29 @@ pub fn write_json_file_atomic<T: Serialize>(path: &Path, data: &T) -> std::io::R
     let tmp_name = format!("{file_name}.{}.{}.tmp", std::process::id(), now_ms());
     let tmp_path = path.with_file_name(tmp_name);
     let json = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp_path, json)?;
-    std::fs::rename(&tmp_path, path)?;
+    let written = write_and_sync(&tmp_path, json.as_bytes()).and_then(|()| std::fs::rename(&tmp_path, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    written
+}
+
+/// 이름을 바꾸기 전에 내용을 디스크까지 내려보낸다 — 안 하면 정전 때 이름만 바뀌고 내용은 빈 파일이 남을 수 있다.
+fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    if let Err(e) = file.sync_all() {
+        // 동기화를 지원하지 않는 저장소에서도 저장은 되게 한다.
+        eprintln!("[json_file] {} 디스크 동기화 실패(저장은 계속합니다): {e}", path.display());
+    }
     Ok(())
+}
+
+/// 비어 있다고 이미 알린 파일 — 갱신마다 다시 기다리거나 로그를 쌓지 않는다.
+fn known_empty() -> &'static Mutex<HashSet<PathBuf>> {
+    static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn unreadable() -> &'static Mutex<HashSet<PathBuf>> {
@@ -42,6 +62,20 @@ pub(crate) fn read_json_text_guarded_with(path: &Path, attempts: u32, gap: std::
     for i in 0..attempts.max(1) {
         match std::fs::read(path) {
             Ok(bytes) => {
+                let mut empties = known_empty().lock().unwrap_or_else(|e| e.into_inner());
+                if !bytes.iter().all(u8::is_ascii_whitespace) {
+                    empties.remove(path);
+                } else if !empties.contains(path) {
+                    // 앱은 빈 JSON을 저장하지 않는다. 다른 프로그램이 쓰는 도중일 수 있으니 바로 "빈 목록"으로 보고 덮어쓰지 않고 다시 읽는다.
+                    if i + 1 < attempts.max(1) {
+                        drop(empties);
+                        std::thread::sleep(gap);
+                        continue;
+                    }
+                    empties.insert(path.to_path_buf());
+                    crate::logging::log_critical(&format!("[json_file] {} 이(가) 비어 있습니다 — 저장된 내용이 없는 것으로 보고 계속합니다", path.display()));
+                }
+                drop(empties);
                 unreadable().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
                 // 쓰는 도중 읽어 멀티바이트 문자가 잘린 경우에도 전체를 버리지 않는다(깨진 글자만 대체 문자로)
                 return Some(String::from_utf8_lossy(&bytes).into_owned());
@@ -194,6 +228,40 @@ mod guard_tests {
         bytes.truncate(bytes.len() - 3); // 마지막 글자 한가운데를 자른다
         std::fs::write(&p, &bytes).unwrap();
         assert!(read_json_text_guarded(&p).is_some(), "UTF-8이 잘려도 읽기 자체는 실패하지 않는다");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_momentarily_empty_file_is_read_again_instead_of_becoming_an_empty_list() {
+        let d = tmpdir();
+        let p = d.join("leads.json");
+        std::fs::write(&p, "").unwrap();
+        let writer = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::fs::write(&p, "[1]").unwrap();
+            })
+        };
+        assert_eq!(read_json_text_guarded_with(&p, 10, std::time::Duration::from_millis(50)).as_deref(), Some("[1]"));
+        writer.join().unwrap();
+        // 계속 비어 있으면 앱이 멈추지 않게 빈 내용으로 넘어가고, 두 번째부터는 기다리지 않는다
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(read_json_text_guarded_with(&p, 2, std::time::Duration::from_millis(5)).as_deref(), Some(""));
+        let started = std::time::Instant::now();
+        read_json_text_guarded_with(&p, 4, std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        write_json_file_atomic(&p, &vec![1]).expect("비어 있던 파일에도 다시 저장할 수 있다");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let d = tmpdir();
+        let p = d.join("a.json");
+        std::fs::create_dir_all(p.join("x")).unwrap();
+        assert!(write_json_file_atomic(&p, &vec![1]).is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

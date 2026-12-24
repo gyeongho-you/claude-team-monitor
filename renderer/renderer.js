@@ -796,7 +796,7 @@ function renderLeadCard(row) {
   return `
     <div class="session-card lead-card ${cardStatusClass} ${selected}" data-lead="${escapeHtml(row.id)}">
       <div class="top-line">
-        <input class="lead-label-input" data-lead-label="${escapeHtml(row.id)}" value="${escapeHtml(row.label || '')}" placeholder="${escapeHtml(row.projectName)}" />
+        <input class="lead-label-input" data-lead-label="${escapeHtml(row.id)}" value="${escapeHtml(row.label || '')}" placeholder="${escapeHtml(row.projectName)}" title="다른 팀장이 이 팀장을 부르는 이름입니다. 실행 중에 바꾸면 세션 이름에는 다음 재시작(새 작업 시작) 때 반영되고, 그때까지는 팀장이 list_leads로 찾습니다. 시크릿 팀장의 이름표는 세션 이름으로 쓰지 않습니다." />
         ${row.secret ? '<span class="secret-badge" title="daily-journal 등 user-level 기록이 안 남는 시크릿 모드입니다">🔒</span>' : ''}
         <span${row.backgroundOnly && !row.offline ? ` title="${escapeHtml(backgroundOnlyTitle(row))}"` : ''}>${escapeHtml(statusLabel)}</span>
       </div>
@@ -4463,10 +4463,42 @@ async function loadOlderPreviousTurns() {
   } finally {
     if (seq === view.loadSeq) view.loadingOlder = false;
   }
-  // 앞에 붙은 만큼 아래로 밀어, 읽던 자리가 그대로 보이게 한다.
-  const fromBottom = chatTranscriptEl.scrollHeight - chatTranscriptEl.scrollTop;
+  const anchor = topVisibleTurn();
   renderPreviousChat();
-  chatTranscriptEl.scrollTop = chatTranscriptEl.scrollHeight - fromBottom;
+  if (anchor) holdTurnInPlace(view, anchor);
+}
+
+// 지금 화면 맨 위에 걸린 턴(뒤에서 몇 번째인지)과 그 화면 위치.
+function topVisibleTurn() {
+  const top = chatTranscriptEl.getBoundingClientRect().top;
+  const turns = chatTranscriptEl.querySelectorAll('.chat-turn');
+  for (let i = 0; i < turns.length; i++) {
+    const r = turns[i].getBoundingClientRect();
+    if (r.bottom > top) return { fromEnd: turns.length - i, offset: r.top - top };
+  }
+  return null;
+}
+
+const HOLD_TURN_FRAMES = 20;
+/**
+ * 앞쪽에 내용이 붙은 뒤에도 읽던 턴을 같은 화면 위치에 둔다. 화면 밖 턴은 추정 높이(content-visibility)라 전체 높이 차이로는 맞출 수 없고,
+ * 화면에 들어오면서 실제 높이로 바뀌므로 몇 프레임 동안 다시 맞춘다. 그 사이 사용자가 움직이면 바로 그만둔다.
+ */
+function holdTurnInPlace(view, anchor) {
+  const turns = chatTranscriptEl.querySelectorAll('.chat-turn');
+  const el = turns[turns.length - anchor.fromEnd];
+  if (!el) return;
+  let frames = HOLD_TURN_FRAMES;
+  const userMoves = ['wheel', 'pointerdown', 'touchstart', 'keydown'];
+  const stop = () => { frames = 0; userMoves.forEach(t => window.removeEventListener(t, stop, true)); };
+  userMoves.forEach(t => window.addEventListener(t, stop, { capture: true, passive: true }));
+  const align = () => {
+    if (frames-- <= 0 || previousView !== view || !el.isConnected) { stop(); return; }
+    const drift = el.getBoundingClientRect().top - chatTranscriptEl.getBoundingClientRect().top - anchor.offset;
+    if (Math.abs(drift) >= 1) chatTranscriptEl.scrollTop += drift;
+    requestAnimationFrame(align);
+  };
+  align();
 }
 
 function renderPreviousChat() {
@@ -5191,6 +5223,9 @@ restartConfirmBtn.addEventListener('click', async () => {
   try {
     const result = await window.api.restartLead(leadId, restartInstructionEl.value.trim());
     if (result && result.id) {
+      // 다음 보드 갱신 전까지 목록에는 옛 id만 있다 — 그대로 두면 새 id로 이 팀장을 못 찾아 "이전 대화" 버튼 등이 잠깐 사라진다.
+      const restartedRow = lastRows.find(r => r.isLead && r.id === leadId);
+      if (restartedRow) restartedRow.id = result.id;
       selectedLeadId = result.id;
       previousView = null; // 새로 시작한 대화를 보여준다
       hideModal(restartLeadPanelEl);

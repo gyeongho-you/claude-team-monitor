@@ -19,6 +19,7 @@ use crate::json_file::write_json_file_atomic;
 use crate::lead_lifecycle::{SECRET_MODE_CLI_ARGS, TEAM_MEMBER_BRIEFING};
 use crate::member_templates::MemberTemplate;
 use crate::paths::is_safe_id;
+use crate::session_name::label_key;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
@@ -49,7 +50,7 @@ pub trait Backend {
         "default"
     }
     /// `claude --bg …`를 실행해 백그라운드 세션의 짧은 id를 돌려준다(실패하면 None)
-    fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Option<String>;
+    fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Result<String, crate::resume::BgFailure>;
     /// 그 디렉토리가 claude 최초 실행 승인이 안 돼 있으면 이유를 돌려준다(준비됐으면 None)
     fn dir_not_ready_reason(&self, dir: &str) -> Option<String>;
     fn now_ms(&self) -> i64;
@@ -101,10 +102,11 @@ fn tool_definitions() -> Value {
         {
             "name": "list_leads",
             "title": "다른 팀장 목록 조회",
-            "description": "Claude Team Monitor에 등록된 팀장들의 목록을 돌려준다 — 사용자가 앱에서 붙인 이름표(label), 디렉토리, 지금 실행 중인지, 그리고 SendMessage로 그 팀장에게 메시지를 보낼 때 쓸 \"주소\"를 담는다. 다른 팀장과 소통해야 할 때(사용자가 \"OO 팀장한테 전해줘\"라고 했을 때 등) ListAgents의 자동 생성 제목(이름표와 다르다)으로 찾지 말고 이 툴로 이름표를 보고 찾아라. 주소는 호출한 그 순간의 값이다(팀장이 재시작되거나 제목이 바뀌면 달라진다) — 보내기 직전에 다시 조회해라.",
+            "description": "Claude Team Monitor에 등록된 팀장들의 목록을 돌려준다 — 사용자가 앱에서 붙인 이름표(label), 디렉토리, 지금 실행 중인지, 그리고 SendMessage로 그 팀장에게 메시지를 보낼 때 쓸 \"주소\"를 담는다. 사용자가 부르는 이름(\"OO 팀장한테 전해줘\")은 이름표일 수 있고, 이름표는 ListAgents의 이름과 다를 수 있다 — ListAgents에 없다고 \"없다\"고 답하지 말고 query에 그 이름을 넣어 이 툴로 확인해라. 정확히 한 명일 때만 주소를 준다. 여러 명이거나 없으면 비슷한 이름을 추측해 보내지 말고 사용자에게 물어라. 주소는 호출한 그 순간의 값이다(팀장이 재시작되거나 제목이 바뀌면 달라진다) — 보내기 직전에 다시 조회해라.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "query": {"type": "string", "description": "찾을 팀장의 이름표. 공백과 대소문자 차이만 무시하고 전체가 같은 것을 찾는다(일부만 같은 것은 찾지 않는다). 오프라인 팀장도 함께 찾는다. 생략하면 전체 목록."},
                     "includeOffline": {"type": "boolean", "description": "오프라인(지금 안 떠있는) 팀장도 목록에 포함할지. 기본 false."}
                 },
                 "additionalProperties": false,
@@ -276,13 +278,15 @@ fn spawn_team_member(be: &dyn Backend, args: &Value) -> Value {
     if secret {
         flags.extend(SECRET_MODE_CLI_ARGS.iter().map(|s| s.to_string()));
     }
-    let Some(member_id) = be.spawn_bg(&flags, &prompt, &resolved_str) else {
-        return error_result(match not_ready {
+    let spawned = be.spawn_bg(&flags, &prompt, &resolved_str);
+    let member_id = match spawned {
+        Ok(id) => id,
+        Err(failure) => return error_result(match not_ready {
             Some(reason) => format!(
                 "팀원 세션 시작에 실패했습니다 — \"{resolved_str}\"에서 {reason} 이게 원인일 수 있습니다. 그 디렉토리에서 터미널로 claude를 한 번 실행해 승인창을 눌러준 뒤 다시 시도해보세요."
             ),
-            None => "claude --bg 실행에 실패했습니다 — claude CLI 설치/로그인 상태 또는 대상 디렉토리를 확인하세요.".to_string(),
-        });
+            None => format!("claude --bg 실행에 실패했습니다 — {} claude CLI 설치/로그인 상태 또는 대상 디렉토리를 확인하세요.", failure.describe()),
+        }),
     };
 
     // 목록에 반영되기 전이면 sessionId는 비어 있을 수 있다(등록은 sessionId 없이도 된다).
@@ -291,10 +295,8 @@ fn spawn_team_member(be: &dyn Backend, args: &Value) -> Value {
     if !is_safe_id(&member_id) {
         return error_result(format!("팀원({member_id})은 떴지만 memberId 형식이 안전하지 않아 등록하지 않았습니다. 직접 ~/.claude/claude-team-monitor/members/ 에 등록을 완료하세요."));
     }
-    let lead_id = lead.get("id").and_then(Value::as_str).unwrap_or("");
     let mut record = serde_json::Map::new();
     record.insert("memberId".into(), json!(member_id));
-    record.insert("leadId".into(), json!(lead_id));
     record.insert("createdAt".into(), json!(be.now_ms()));
     if let Some(r) = role {
         record.insert("role".into(), json!(r));
@@ -306,7 +308,12 @@ fn spawn_team_member(be: &dyn Backend, args: &Value) -> Value {
     if secret {
         record.insert("secret".into(), json!(true));
     }
-    if let Err(e) = write_json_file_atomic(&be.members_dir().join(format!("{member_id}.json")), &Value::Object(record)) {
+    let registered = crate::session_registry::with_latest_lead_id(&be.leads_path(), lead_internal, lead_id_str, |latest| {
+        record.insert("leadId".into(), json!(latest));
+        crate::session_registry::write_member_file(&be.members_dir(), &member_id, &record)
+    });
+    if let Err(e) = registered {
+        crate::logging::log_critical(&format!("[mcp-server] 팀원 {member_id} 등록을 저장하지 못했습니다: {e}"));
         return error_result(format!(
             "팀원({member_id})은 떴지만 등록에 실패했습니다: {e}. 직접 ~/.claude/claude-team-monitor/members/{member_id}.json을 만들어 등록을 완료하세요."
         ));
@@ -377,30 +384,38 @@ fn list_leads(be: &dyn Backend, args: &Value) -> Value {
             *name_counts.entry(n).or_insert(0) += 1;
         }
     }
-    let mut lines: Vec<String> = Vec::new();
     let all_leads = match read_leads(be) {
         Ok(l) => l,
         Err(e) => return error_result(e),
     };
-    for lead in all_leads {
-        let sid = lead_session_id(&lead).to_string();
-        let live = agents.iter().find(|a| !sid.is_empty() && a.session_id == sid);
-        if live.is_none() && !include_offline {
-            continue;
-        }
+    let label_of = |lead: &Value| lead.get("label").and_then(Value::as_str).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty());
+    let live_of = |lead: &Value| {
+        let sid = lead_session_id(lead);
+        agents.iter().find(|a| !sid.is_empty() && a.session_id == sid)
+    };
+    // 이름표가 같은 팀장이 여럿인데 하나의 주소만 보고 보내는 일이 없게, 오프라인까지 센다.
+    let twins_of = |label: &str| all_leads.iter().filter(|l| label_of(l).is_some_and(|x| label_key(&x) == label_key(label))).count();
+    let describe = |lead: &Value, with_address: bool| {
+        let live = live_of(lead);
         let is_me = matches!((&me, live), (Some(m), Some(l)) if m.session_id == l.session_id);
         let target_dir = lead.get("targetDir").and_then(Value::as_str).unwrap_or("");
         let dir_name = Path::new(target_dir).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let label = lead.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        let ai_title = lead.get("aiTitle").and_then(Value::as_str).filter(|s| !s.is_empty());
-        let title = label.or(ai_title).unwrap_or("(이름표 없음)");
+        let label = label_of(lead);
+        let ai_title = lead.get("aiTitle").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let twins = label.as_deref().map_or(0, twins_of);
+        let title = match label {
+            Some(l) if twins > 1 => format!("이름표: {l} (같은 이름표 {twins}명 — 디렉토리로 구분)"),
+            Some(l) => format!("이름표: {l}"),
+            None => format!("(이름표 없음){}", ai_title.map(|t| format!(" 제목: {t}")).unwrap_or_default()),
+        };
         let address = match live {
             None => "오프라인 — SendMessage 불가".to_string(),
             Some(_) if is_me => "바로 너 자신 — 자기 자신에게 보내지 마라".to_string(),
+            Some(_) if !with_address => "하나로 정해지지 않아 알려 주지 않음".to_string(),
             Some(l) => match l.name.as_deref().filter(|n| !n.is_empty()) {
                 None => "이름 없음 — 지금은 주소를 못 잡는다".to_string(),
                 Some(n) if name_counts.get(n).copied().unwrap_or(0) > 1 => format!("\"{n}\" (이름이 중복돼서 정확히 지목 불가 — 사용자에게 확인해라)"),
-                Some(n) => format!("to: \"{n}\""),
+                Some(n) => format!("to: {}", json!(n)),
             },
         };
         let status = match live {
@@ -408,8 +423,29 @@ fn list_leads(be: &dyn Backend, args: &Value) -> Value {
             None => "-".to_string(),
         };
         let secret = if lead.get("secret").and_then(Value::as_bool).unwrap_or(false) { " | 시크릿 모드" } else { "" };
-        lines.push(format!("- {title} | 디렉토리: {dir_name} ({target_dir}) | 상태: {status}{secret} | 주소: {address}"));
+        format!("- {title} | 디렉토리: {dir_name} ({target_dir}) | 상태: {status}{secret} | 주소: {address}")
+    };
+
+    if let Some(query) = args.get("query").and_then(Value::as_str).map(str::trim).filter(|q| !label_key(q).is_empty()) {
+        let found: Vec<&Value> = all_leads.iter().filter(|l| label_of(l).is_some_and(|x| label_key(&x) == label_key(query))).collect();
+        return text_result(match found.as_slice() {
+            [one] => format!("이름표가 \"{query}\"인 팀장 1명:\n{}", describe(one, true)),
+            [] => {
+                let mut labels: Vec<String> = all_leads.iter().filter_map(&label_of).collect();
+                labels.sort();
+                labels.dedup();
+                let known = if labels.is_empty() { "이름표가 붙은 팀장이 없습니다.".to_string() } else { format!("있는 이름표: {}", labels.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ")) };
+                format!("이름표가 \"{query}\"인 팀장이 없습니다. {known} 비슷한 이름을 추측해서 보내지 말고 사용자에게 확인해라.")
+            }
+            many => format!(
+                "이름표가 \"{query}\"인 팀장이 {}명이라 하나로 정할 수 없습니다. 보내지 말고, 디렉토리를 보여 주며 사용자에게 어느 쪽인지 물어라. 정해지면 query 없이 list_leads를 불러 그 디렉토리의 주소를 써라:\n{}",
+                many.len(),
+                many.iter().map(|l| describe(l, false)).collect::<Vec<_>>().join("\n")
+            ),
+        });
     }
+
+    let lines: Vec<String> = all_leads.iter().filter(|l| include_offline || live_of(l).is_some()).map(|l| describe(l, true)).collect();
     if lines.is_empty() {
         return text_result("조회된 팀장이 없습니다.");
     }
@@ -490,8 +526,8 @@ impl Backend for RealBackend {
     fn members_dir(&self) -> PathBuf {
         crate::paths::members_dir()
     }
-    fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Option<String> {
-        crate::resume::run_claude_bg_blocking(flags, &crate::long_prompt_guard::resolve_long_prompt(prompt), cwd)
+    fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Result<String, crate::resume::BgFailure> {
+        crate::resume::run_claude_bg_blocking(&crate::resume::BgPurpose::Fresh, flags, &crate::long_prompt_guard::resolve_long_prompt(prompt), cwd)
     }
     fn dir_not_ready_reason(&self, dir: &str) -> Option<String> {
         let r = crate::claude_readiness::check_directory_claude_ready(dir);
@@ -533,7 +569,7 @@ pub fn handle_message_for_session(session_id: &str, msg: &Value) -> Option<Value
         fn members_dir(&self) -> PathBuf {
             RealBackend.members_dir()
         }
-        fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Option<String> {
+        fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Result<String, crate::resume::BgFailure> {
             RealBackend.spawn_bg(flags, prompt, cwd)
         }
         fn dir_not_ready_reason(&self, dir: &str) -> Option<String> {
@@ -639,6 +675,7 @@ mod tests {
         spawn_result: Option<String>,
         not_ready: Option<String>,
         spawned: RefCell<Vec<(Vec<String>, String, String)>>,
+        leads_after_spawn: Option<Value>,
         counter: RefCell<u32>,
     }
 
@@ -661,7 +698,7 @@ mod tests {
         fn new(agents: Vec<AgentEntry>) -> Fake {
             let dir = std::env::temp_dir().join(format!("ctm-mcp-test-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            Fake { dir, agents: Ok(agents), ppid: Some(100), spawn_result: Some("abcd1234".to_string()), not_ready: None, spawned: RefCell::new(vec![]), counter: RefCell::new(0) }
+            Fake { dir, agents: Ok(agents), ppid: Some(100), spawn_result: Some("abcd1234".to_string()), not_ready: None, spawned: RefCell::new(vec![]), leads_after_spawn: None, counter: RefCell::new(0) }
         }
         fn put_leads(&self, leads: Value) {
             std::fs::write(self.leads_path(), serde_json::to_string(&leads).unwrap()).unwrap();
@@ -687,9 +724,12 @@ mod tests {
         fn members_dir(&self) -> PathBuf {
             self.dir.join("members")
         }
-        fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Option<String> {
+        fn spawn_bg(&self, flags: &[String], prompt: &str, cwd: &str) -> Result<String, crate::resume::BgFailure> {
             self.spawned.borrow_mut().push((flags.to_vec(), prompt.to_string(), cwd.to_string()));
-            self.spawn_result.clone()
+            if let Some(leads) = &self.leads_after_spawn {
+                self.put_leads(leads.clone());
+            }
+            self.spawn_result.clone().ok_or(crate::resume::BgFailure::Exited(Some(1)))
         }
         fn dir_not_ready_reason(&self, _dir: &str) -> Option<String> {
             self.not_ready.clone()
@@ -905,12 +945,59 @@ mod tests {
         ]));
         let t = text_of(&call_tool(&be, "list_leads", &json!({})));
         assert!(t.starts_with("등록된 팀장 3명:"), "{t}");
-        assert!(t.contains("바로 너 자신") && t.contains("중복돼서") && t.contains("- 제목 |"));
+        assert!(t.contains("바로 너 자신") && t.contains("중복돼서") && t.contains("(이름표 없음) 제목: 제목 |"));
         assert!(!t.contains("꺼짐"));
         let t = text_of(&call_tool(&be, "list_leads", &json!({"includeOffline": true})));
         assert!(t.starts_with("등록된 팀장 4명:") && t.contains("오프라인") && t.contains("시크릿 모드"));
         let be = Fake::new(vec![]);
         assert_eq!(text_of(&call_tool(&be, "list_leads", &json!({}))), "조회된 팀장이 없습니다.");
+    }
+
+    #[test]
+    fn a_member_belongs_to_the_lead_even_if_it_restarted_while_the_member_was_starting() {
+        let mut be = Fake::new(vec![agent("lead1", "sess-lead", 100, "background", None)]);
+        let lead = |id: &str, sid: &str| json!([{"id":id,"internalId":"int-1","sessionId":sid,"targetDir":abs("main"),"approvedMembers":[abs("repo")]}]);
+        be.put_leads(lead("lead1", "sess-lead"));
+        be.leads_after_spawn = Some(lead("lead2", "sess-new"));
+        let r = call_tool(&be, "spawn_team_member", &json!({"targetDir": abs("repo"), "instruction": "x", "label": "a"}));
+        assert!(!is_error(&r), "{}", text_of(&r));
+        let member: Value = serde_json::from_str(&std::fs::read_to_string(be.members_dir().join("abcd1234.json")).unwrap()).unwrap();
+        assert_eq!(member["leadId"], "lead2");
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_registered_is_not_reported_as_created() {
+        let be = Fake::new(vec![agent("lead1", "sess-lead", 100, "background", None)]);
+        be.put_leads(json!([{"id":"lead1","sessionId":"sess-lead","targetDir":abs("main"),"approvedMembers":[abs("repo")]}]));
+        std::fs::create_dir_all(be.members_dir().join("abcd1234.json").join("x")).unwrap();
+        let r = call_tool(&be, "spawn_team_member", &json!({"targetDir": abs("repo"), "instruction": "x", "label": "a"}));
+        assert!(is_error(&r) && text_of(&r).contains("등록에 실패"), "{}", text_of(&r));
+    }
+
+    #[test]
+    fn list_leads_query_gives_an_address_only_for_exactly_one_match() {
+        let be = Fake::new(vec![
+            agent("l1", "s1", 100, "background", Some("자동 제목")),
+            agent("l2", "s2", 200, "background", Some("Pay \"팀\"")),
+            agent("l3", "s3", 300, "background", Some("셋")),
+        ]);
+        be.put_leads(json!([
+            {"id":"l1","sessionId":"s1","targetDir":abs("one"),"label":"나"},
+            {"id":"l2","sessionId":"s2","targetDir":abs("two"),"label":"Pay 팀장"},
+            {"id":"l3","sessionId":"s3","targetDir":abs("three"),"label":"중복"},
+            {"id":"l4","sessionId":"s4","targetDir":abs("four"),"label":"중 복"},
+            {"id":"l5","sessionId":"s5","targetDir":abs("five"),"label":"꺼짐"}
+        ]));
+        let ask = |q: &str| text_of(&call_tool(&be, "list_leads", &json!({"query": q})));
+        let t = ask(" pay팀장 ");
+        assert!(t.contains("1명") && t.contains(r#"to: "Pay \"팀\"""#), "이름표가 아니라 지금 통하는 주소를 준다: {t}");
+        let t = ask("중복");
+        assert!(t.contains("2명") && t.contains("three") && t.contains("four") && !t.contains("to: "), "{t}");
+        let t = ask("Pay");
+        assert!(t.contains("없습니다") && t.contains("\"Pay 팀장\"") && !t.contains("to: "), "일부만 같으면 추측하지 않는다: {t}");
+        assert!(ask("꺼짐").contains("오프라인"));
+        assert!(ask("  ").starts_with("등록된 팀장 3명"), "빈 검색어는 전체 목록");
+        assert!(text_of(&call_tool(&be, "list_leads", &json!({}))).contains("같은 이름표 2명"), "꺼진 쪽까지 세어 알려 준다");
     }
 
     #[test]

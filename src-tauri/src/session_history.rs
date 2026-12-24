@@ -19,7 +19,11 @@ fn history_path() -> std::path::PathBuf {
 
 fn read_at(path: &Path) -> History {
     let Some(raw) = read_json_text_guarded(path) else { return History::new() };
-    serde_json::from_str::<History>(&raw).unwrap_or_default()
+    serde_json::from_str::<History>(&raw).unwrap_or_else(|_| {
+        // 다음 저장이 이 파일을 덮어쓰므로 원본을 먼저 보관한다.
+        crate::json_file::backup_corrupt_json(path, &raw);
+        History::new()
+    })
 }
 
 /// sessionId가 `old`에서 `new`로 바뀌는 시점에 부른다. 같은 값이거나 비어 있으면 아무 것도 안 한다.
@@ -137,6 +141,10 @@ mod tests {
         let p = temp_file("corrupt");
         std::fs::write(&p, "{ not json").unwrap();
         assert!(previous_session_ids_at(&p, "lead-a").is_empty());
+        remember_replaced_session_at(&p, "lead-a", "s1", "s2");
+        let kept: Vec<String> = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+        assert_eq!(kept, vec!["{ not json".to_string()], "덮어쓰기 전에 원본을 보관한다");
+        assert_eq!(previous_session_ids_at(&p, "lead-a"), vec!["s1".to_string()]);
     }
 
     #[test]

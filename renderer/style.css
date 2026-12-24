@@ -382,6 +382,7 @@ body.modal-open { overflow: hidden; }
 #restart-cancel-btn, #end-work-cancel-btn { background: var(--border-2); color: var(--text); margin-left: 6px; }
 #restart-status, #end-work-status { margin-top: 8px; color: var(--success); font-size: 11px; }
 .pending-warning { color: var(--warning); font-size: 11px; margin-bottom: 8px; }
+#chat-find-bar[hidden] { display: none; }
 #chat-find-bar {
   display: flex;
   align-items: center;

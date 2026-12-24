@@ -34,6 +34,7 @@ mod previous_sessions;
 mod session_history;
 mod session_lines;
 mod session_model;
+mod session_name;
 mod session_registry;
 mod env_check;
 mod panel_actions;

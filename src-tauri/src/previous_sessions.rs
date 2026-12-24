@@ -3,7 +3,7 @@
 // 요청받은 sessionId가 그 팀장의 이전 목록에 있을 때만 읽는다 — 화면이 임의의 세션 파일을 열 수 있게 하지 않는다.
 
 use crate::session_registry::{load_leads, LeadRecord};
-use crate::transcript::{session_ai_title, session_file_path, session_turns, TranscriptEntry};
+use crate::transcript::{session_topic, session_file_path, session_turns, TranscriptEntry};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -46,7 +46,7 @@ struct Source<'a> {
     turns_of: &'a dyn Fn(&str, &str) -> Vec<TranscriptEntry>,
 }
 
-const REAL: Source<'static> = Source { file_of: &session_file_path, title_of: &session_ai_title, turns_of: &session_turns };
+const REAL: Source<'static> = Source { file_of: &session_file_path, title_of: &session_topic, turns_of: &session_turns };
 
 /// 현재 세션을 뺀 이전 세션 번호(최신 것부터).
 fn previous_ids(lead: &LeadRecord, remembered_oldest_first: Vec<String>) -> Vec<String> {

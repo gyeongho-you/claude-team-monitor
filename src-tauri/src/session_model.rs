@@ -28,14 +28,32 @@ fn state_path(jobs_dir: &Path, id: &str) -> std::path::PathBuf {
 
 /// job의 respawnFlags에 저장된 --model 값(없으면 None = 기본 모델). 예: "haiku", "sonnet[1m]".
 pub(crate) fn read_model_in(jobs_dir: &Path, id: &str) -> Option<String> {
+    respawn_flag_in(jobs_dir, id, "--model")
+}
+
+fn read_job(jobs_dir: &Path, id: &str) -> Option<serde_json::Value> {
     if !is_safe_id(id) {
         return None;
     }
-    let raw = std::fs::read_to_string(state_path(jobs_dir, id)).ok()?;
-    let data: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    serde_json::from_str(&std::fs::read_to_string(state_path(jobs_dir, id)).ok()?).ok()
+}
+
+/// 이 세션을 띄울 때 준 옵션 `flag`의 값(데몬이 저장한 것). 읽기 전용.
+pub(crate) fn respawn_flag_in(jobs_dir: &Path, id: &str, flag: &str) -> Option<String> {
+    let data = read_job(jobs_dir, id)?;
     let flags = data.get("respawnFlags")?.as_array()?;
-    let pos = flags.iter().position(|f| f.as_str() == Some("--model"))?;
+    let pos = flags.iter().position(|f| f.as_str() == Some(flag))?;
     flags.get(pos + 1)?.as_str().map(str::to_string)
+}
+
+/// 세션 목록에서 sessionId를 못 찾았을 때의 보조 수단 — 데몬의 작업 기록에 적힌 값. 공개된 형식이 아니라서 UUID 모양일 때만 믿는다.
+pub(crate) fn job_session_id(id: &str) -> Option<String> {
+    job_session_id_in(&jobs_dir(), id)
+}
+
+pub(crate) fn job_session_id_in(jobs_dir: &Path, id: &str) -> Option<String> {
+    let sid = read_job(jobs_dir, id)?.get("sessionId")?.as_str()?.to_string();
+    uuid::Uuid::parse_str(&sid).ok().map(|_| sid)
 }
 
 pub(crate) fn read_model(id: &str) -> Option<String> {

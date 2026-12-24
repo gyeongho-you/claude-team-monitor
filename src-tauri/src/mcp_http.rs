@@ -72,6 +72,27 @@ pub fn bind_token(token: &str, session_id: &str) {
     }
 }
 
+/// 짧은 id에 임시로 묶여 있던 토큰을 진짜 sessionId로 옮긴다(없으면 아무 일도 안 한다).
+pub fn rebind_session(short_id: &str, session_id: &str) {
+    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load_store();
+    if rebind_in(&mut map, short_id, session_id) {
+        save_store(&map);
+    }
+}
+
+fn rebind_in(map: &mut HashMap<String, String>, short_id: &str, session_id: &str) -> bool {
+    if short_id.is_empty() || session_id.is_empty() || short_id == session_id {
+        return false;
+    }
+    let mut changed = false;
+    for bound in map.values_mut().filter(|s| *s == short_id) {
+        *bound = session_id.to_string();
+        changed = true;
+    }
+    changed
+}
+
 #[derive(Debug, PartialEq)]
 enum TokenLookup {
     Unknown,
@@ -382,6 +403,14 @@ mod tests {
         assert_eq!(p.method, "POST");
         assert_eq!(p.path, "/mcp");
         assert!(parse_head("garbage").is_none());
+    }
+
+    #[test]
+    fn a_token_bound_to_a_short_id_moves_to_the_real_session() {
+        let mut map = HashMap::from([("t1".to_string(), "abcd1234".to_string()), ("t2".to_string(), "other".to_string()), ("t3".to_string(), String::new())]);
+        assert!(rebind_in(&mut map, "abcd1234", "sess-real"));
+        assert_eq!((map["t1"].as_str(), map["t2"].as_str(), map["t3"].as_str()), ("sess-real", "other", ""));
+        assert!(!rebind_in(&mut map, "", "sess-x"), "아직 안 묶인 토큰을 아무 세션에나 주면 안 된다");
     }
 
     #[test]

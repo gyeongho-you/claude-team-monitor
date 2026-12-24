@@ -361,8 +361,32 @@ fn ai_title_of(line: &str) -> Option<String> {
     Some(rec.get("aiTitle")?.as_str()?.to_string()).filter(|t| !t.is_empty())
 }
 
-pub(crate) fn session_ai_title(cwd: &str, session_id: &str) -> Option<String> {
-    ai_title_in_file(&session_file_path(cwd, session_id))
+/// 대화 주제 — claude가 붙인 제목, 없으면(--name으로 띄운 세션에는 제목이 안 붙는다) 사용자의 최근 요청 한 줄.
+pub(crate) fn session_topic(cwd: &str, session_id: &str) -> Option<String> {
+    let file = session_file_path(cwd, session_id);
+    ai_title_in_file(&file).or_else(|| file.exists().then(|| topic_from_turns(&read_tail_turns(&file))).flatten())
+}
+
+const TOPIC_MAX_CHARS: usize = 60;
+
+fn topic_from_turns(turns: &[TranscriptEntry]) -> Option<String> {
+    turns.iter().rev().find_map(|t| request_line(&t.prompt))
+}
+
+/// 사용자가 쓴 첫 줄만 뽑는다. 앱이 넣은 알림과 다른 세션의 메시지는 주제가 아니므로 None.
+fn request_line(prompt: &str) -> Option<String> {
+    if prompt.contains("[알림]") || prompt.contains("<task-notification>") || prompt.contains("<cross-session-message") {
+        return None;
+    }
+    let text = match prompt.split_once("<command-args>") {
+        Some((_, args)) => args.split("</command-args>").next().unwrap_or(args),
+        None => prompt.trim_start().strip_prefix("/team-lead").unwrap_or(prompt),
+    };
+    // 시작 지시문 뒤에 앱이 붙인 안내는 뺀다.
+    let text = text.split("사전 승인된 팀원").next().unwrap_or(text);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('<'))?;
+    let short: String = line.chars().take(TOPIC_MAX_CHARS).collect();
+    Some(if short.len() < line.len() { format!("{}…", short.trim_end()) } else { short })
 }
 
 fn ai_title_in_file(file: &Path) -> Option<String> {
@@ -639,6 +663,17 @@ mod tests {
         append(&path, &format!("{}\n", user_line("2026-09-17T04:00:00Z", "새 질문")));
         assert_eq!(read_tail_turns(&path).last().map(|t| t.prompt.clone()).as_deref(), Some("새 질문"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_topic_is_the_latest_thing_the_user_asked_for() {
+        let turn = |p: &str| TranscriptEntry { time: String::new(), prompt: p.to_string(), answer: String::new() };
+        let first = "<command-message>team-lead</command-message>\n<command-name>/team-lead</command-name>\n<command-args>결제 오류를 고쳐줘\n\n사전 승인된 팀원 디렉토리가 없음\n\n사용자가 앱에서 너에게 붙인 이름표: \"결제\"</command-args>";
+        assert_eq!(topic_from_turns(&[turn(first)]).as_deref(), Some("결제 오류를 고쳐줘"));
+        assert_eq!(topic_from_turns(&[turn("/team-lead 화면 정리\n둘째 줄")]).as_deref(), Some("화면 정리"));
+        assert_eq!(topic_from_turns(&[turn(first), turn("환불도 봐줘"), turn("[알림] 팀원이 끝났습니다"), turn("<cross-session-message from=\"a\">x</cross-session-message>")]).as_deref(), Some("환불도 봐줘"));
+        assert_eq!(topic_from_turns(&[turn(&"긴".repeat(200))]).unwrap().chars().count(), TOPIC_MAX_CHARS + 1);
+        assert_eq!(topic_from_turns(&[turn("[알림] 하나뿐")]), None);
     }
 
     #[test]

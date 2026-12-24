@@ -174,10 +174,27 @@ pub struct SessionRow {
     pub previous_session_count: usize,
 }
 
+/// 세션 이름이 이름표에서 온 것이면 카드의 주제 자리에 같은 말이 두 번 나온다 — 대신 대화 주제를 넣는다.
+fn with_topic_as_name(agent: AgentEntry, lead: Option<&LeadRecord>, jobs_dir: &std::path::Path, topic_of: &dyn Fn(&str, &str) -> Option<String>) -> AgentEntry {
+    let (Some(lead), Some(name)) = (lead, agent.name.as_deref()) else { return agent };
+    let from_label = lead.label.as_deref().and_then(crate::session_name::name_for_label).as_deref() == Some(name);
+    // 띄운 뒤 이름표를 바꿨으면 띄울 때 준 이름과 비교해야 한다.
+    let given_at_launch = || agent.id.as_deref().and_then(|id| crate::session_model::respawn_flag_in(jobs_dir, id, "--name")).as_deref() == Some(name);
+    if !from_label && !given_at_launch() {
+        return agent;
+    }
+    let topic = topic_of(&agent.cwd, &agent.session_id);
+    AgentEntry { name: topic, ..agent }
+}
+
 fn build_row(agent: AgentEntry, lead: Option<&LeadRecord>, member: Option<&MemberRecord>) -> SessionRow {
     let is_lead = lead.is_some();
-    let project_name = resolve_project_name(&agent.session_id, &agent.cwd);
-    let preview = get_latest_preview(&project_name, &agent.session_id, &agent.cwd);
+    // 대화 기록(daily-journal)은 세션이 실제로 있는 폴더 이름으로 저장되므로 조회에는 cwd를 쓴다.
+    let journal_name = resolve_project_name(&agent.session_id, &agent.cwd);
+    let preview = get_latest_preview(&journal_name, &agent.session_id, &agent.cwd);
+    // 화면에 보이는 이름은 팀장이 워크트리에 들어가 있어도 오프라인일 때와 같게 한다.
+    let project_name = lead.map_or(journal_name, |l| resolve_project_name(&agent.session_id, &l.target_dir));
+    let agent = with_topic_as_name(agent, lead, &crate::paths::jobs_dir(), &crate::transcript::session_topic);
     SessionRow {
         lead_id: member.map(|m| m.lead_id.clone()),
         role: member.and_then(|m| m.role.clone()),
@@ -243,7 +260,7 @@ pub(crate) fn has_live_member(lead_id: &str, members: &[MemberRecord], agent_ids
 // 직접 구성한다(pid/status/state/waitingFor은 알 길이 없어 전부 없음).
 fn build_lead_record_row(lead: &LeadRecord, offline: bool) -> SessionRow {
     let project_name = resolve_project_name(&lead.session_id, &lead.target_dir);
-    let name = lead.ai_title.clone().or_else(|| crate::transcript::session_ai_title(&lead.target_dir, &lead.session_id));
+    let name = lead.ai_title.clone().or_else(|| crate::transcript::session_topic(&lead.target_dir, &lead.session_id));
     let preview = get_latest_preview(&project_name, &lead.session_id, &lead.target_dir);
     SessionRow {
         agent: AgentEntry {
@@ -358,6 +375,35 @@ pub fn reconcile_lead_ids(agents: &[AgentEntry], leads: &mut [LeadRecord]) -> Ve
     renames
 }
 
+/// 시작할 때 sessionId를 못 찾아 짧은 id가 대신 들어간 팀장을 찾아 진짜 값으로 채운다. 반환값은 (짧은 id, sessionId) — 호출부가 MCP 토큰도 옮긴다.
+/// 짧은 id가 맞는 세션이라 위 reconcile_lead_ids는 이 상태를 정상으로 보고 지나친다.
+fn fill_missing_session_ids(agents: &[AgentEntry], leads: &mut [LeadRecord]) -> Vec<(String, String)> {
+    let mut filled = Vec::new();
+    for lead in leads.iter_mut().filter(|l| l.lacks_session_id()) {
+        if let Some(sid) = crate::resume::session_id_in(agents, &lead.id) {
+            lead.session_id = sid.clone();
+            filled.push((lead.id.clone(), sid));
+        }
+    }
+    filled
+}
+
+/// 이미 끝낸 유령 항목을 목록에서 뺀다. 그 뒤에 프로세스가 생겼으면(이어하기) 다시 보통 세션으로 본다.
+/// `fetched_at`은 이 목록을 조회하기 시작한 시각 — 끝내기 전에 조회한 옛 목록으로 표시를 지우지 않는다.
+fn drop_ended_ghosts(mut agents: Vec<AgentEntry>, ended: &mut HashMap<String, i64>, fetched_at: i64) -> Vec<AgentEntry> {
+    agents.retain(|a| {
+        let Some((id, ended_at)) = a.id.as_ref().and_then(|id| ended.get(id).map(|t| (id.clone(), *t))) else { return true };
+        if crate::resume::is_ghost_agent(a) {
+            return false;
+        }
+        if fetched_at > ended_at {
+            ended.remove(&id);
+        }
+        true
+    });
+    agents
+}
+
 // reconcileMemberIds(main.ts) 포팅 — B-4. 팀원도 B-3과 같은 문제를 겪는데 훨씬 심각하다 — 팀장은
 // 낡은 id로 잘못 표시만 되지만, 팀원은 cleanup_stale_members가 결국 "죽은 것"으로 보고 등록
 // 파일을 영구히 지워버린다(실사고 확인: g1cl-mgt의 팀원). 짧은 id로 못 찾은 살아있는 세션을
@@ -383,11 +429,11 @@ pub(crate) fn reconcile_member_ids_in(dir: &std::path::Path, agents: &[AgentEntr
         .into_iter()
         .map(|m| {
             if let Some(live_agent) = agent_by_id.get(m.member_id.as_str()).copied() {
-                if m.session_id.is_some() {
+                if m.session_id.is_some() || live_agent.session_id.is_empty() {
                     return m;
                 }
                 let updated = MemberRecord { session_id: Some(live_agent.session_id.clone()), ..m };
-                register_member_in(dir, &updated);
+                let _ = register_member_in(dir, &updated); // 실패하면 다음 갱신 때 다시 채운다
                 return updated;
             }
             let Some(session_id) = m.session_id.as_deref() else { return m };
@@ -400,6 +446,11 @@ pub(crate) fn reconcile_member_ids_in(dir: &std::path::Path, agents: &[AgentEntr
                 "[reconcile_member_ids] 팀원 {}(팀장 {})의 짧은 id가 이 앱 밖에서 바뀐 것을 발견해 {}로 등록 파일을 옮깁니다.",
                 m.member_id, m.lead_id, matched_id
             );
+            let renamed = MemberRecord { member_id: matched_id.to_string(), ..m.clone() };
+            // 새 파일이 저장된 뒤에만 옛 파일을 지운다 — 실패하면 옛 등록이 남아 다음 갱신 때 다시 옮긴다.
+            if register_member_in(dir, &renamed).is_err() {
+                return m;
+            }
             let _ = fs::remove_file(dir.join(format!("{}.json", m.member_id)));
             {
                 let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
@@ -410,8 +461,6 @@ pub(crate) fn reconcile_member_ids_in(dir: &std::path::Path, agents: &[AgentEntr
                     guard.last_member_status.insert(matched_id.to_string(), v);
                 }
             }
-            let renamed = MemberRecord { member_id: matched_id.to_string(), ..m };
-            register_member_in(dir, &renamed);
             renamed
         })
         .collect()
@@ -501,9 +550,14 @@ static LAST_GOOD_ROWS: std::sync::Mutex<Option<Vec<SessionRow>>> = std::sync::Mu
 static AGENTS_FETCH_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STAGE_LIVE_ROWS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn other_stage_ms(total: u64, agents: u64, live_rows: u64) -> u64 {
+    total.saturating_sub(agents).saturating_sub(live_rows)
+}
+
 // 보드 갱신이 느려지면(전송 버튼이 "전송 중..."에 오래 멈추는 등) 어느 단계가 오래 걸렸는지 앱 로그에 남긴다.
 async fn get_live_session_rows_inner() -> Vec<SessionRow> {
     use std::sync::atomic::Ordering::Relaxed;
+    STAGE_LIVE_ROWS_MS.store(0, Relaxed); // 조회에 실패하면 이 단계까지 가지 않는다 — 지난번 값이 남아 있으면 안 된다
     let t0 = std::time::Instant::now();
     let rows = get_live_session_rows_inner_impl().await;
     let total = t0.elapsed().as_millis();
@@ -512,7 +566,7 @@ async fn get_live_session_rows_inner() -> Vec<SessionRow> {
             "[live_rows] 보드 갱신이 {total}ms 걸렸습니다(agents 조회 {}ms, 라이브 행 구성 {}ms, 그 외 {}ms)",
             STAGE_AGENTS_MS.load(Relaxed),
             STAGE_LIVE_ROWS_MS.load(Relaxed),
-            total as u64 - STAGE_AGENTS_MS.load(Relaxed).min(total as u64) - STAGE_LIVE_ROWS_MS.load(Relaxed).min(total as u64)
+            other_stage_ms(total as u64, STAGE_AGENTS_MS.load(Relaxed), STAGE_LIVE_ROWS_MS.load(Relaxed))
         ));
     }
     rows
@@ -544,6 +598,7 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
             Vec::new()
         }
     };
+    let agents = drop_ended_ghosts(agents, &mut state().lock().unwrap_or_else(|e| e.into_inner()).ended_ghosts, now);
     let mut agent_id_set: HashSet<String> = agents.iter().filter_map(|a| a.id.clone()).collect();
 
     // reconcileLeadIds(main.ts:1585-1592)와 동일한 순서 — leads.json 쓰기가 필요해서
@@ -551,7 +606,13 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
     // 이번에 처음으로 leads.json에 쓰기 시작하므로 반드시 이 락을 거쳐야 한다.
     let reconciled = with_leads_lock(|leads_mut| {
         let renames = reconcile_lead_ids(&agents, leads_mut);
-        let dirty = !renames.is_empty();
+        let filled = fill_missing_session_ids(&agents, leads_mut);
+        // 토큰은 짧은 id에 묶여 있다 — 기록과 함께 옮기지 않으면 이 팀장의 도구 호출이 계속 "세션을 찾지 못함"이 된다.
+        for (short_id, session_id) in &filled {
+            crate::mcp_http::rebind_session(short_id, session_id);
+            log_critical(&format!("[live_rows] 팀장 {short_id}의 sessionId를 뒤늦게 확인해 채웠습니다."));
+        }
+        let dirty = !renames.is_empty() || !filled.is_empty();
         (dirty, (leads_mut.clone(), renames))
     })
     .await;
@@ -560,6 +621,7 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
         log_critical(&format!("[live_rows] 바뀐 팀장 id를 저장하지 못했습니다(다음 갱신 때 다시 시도합니다): {e}"));
         let mut leads = load_leads();
         reconcile_lead_ids(&agents, &mut leads);
+        fill_missing_session_ids(&agents, &mut leads);
         (leads, Vec::new())
     });
 
@@ -569,7 +631,7 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
         let rename_map: HashMap<&str, &str> = lead_renames.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
         for m in load_members() {
             if let Some(&new_lead_id) = rename_map.get(m.lead_id.as_str()) {
-                register_member(&MemberRecord { lead_id: new_lead_id.to_string(), ..m });
+                let _ = register_member(&MemberRecord { lead_id: new_lead_id.to_string(), ..m });
             }
         }
         for (old_id, new_id) in &lead_renames {
@@ -929,7 +991,7 @@ mod tests {
         let _g = crate::board_state::test_global_lock();
         let dir = temp_members_dir("rename");
         let old = fake_member("old-member-id", "lead-1", Some("shared-session"), 1_000);
-        register_member_in(&dir, &old);
+        register_member_in(&dir, &old).unwrap();
 
         struct Cleanup;
         impl Drop for Cleanup {
@@ -975,6 +1037,78 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_member_whose_new_file_cannot_be_saved_keeps_the_old_one() {
+        let dir = temp_members_dir("rename_fail");
+        let old = fake_member("old-m", "lead-1", Some("shared"), 1_000);
+        register_member_in(&dir, &old).unwrap();
+        fs::create_dir_all(dir.join("new-m.json").join("x")).unwrap(); // 새 파일 자리를 막는다
+        let updated = reconcile_member_ids_in(&dir, &[fake_agent("new-m", "shared")], vec![old]);
+        assert_eq!(updated[0].member_id, "old-m");
+        assert!(dir.join("old-m.json").is_file(), "저장 실패가 등록을 없애면 안 된다");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_slow_refresh_log_never_underflows() {
+        assert_eq!(other_stage_ms(2000, 1500, 300), 200);
+        assert_eq!(other_stage_ms(2000, 1999, 2), 0);
+    }
+
+    #[test]
+    fn a_lead_recorded_with_its_short_id_gets_the_real_session_id_later() {
+        let mut short = fake_lead("abcd1234");
+        short.session_id = "abcd1234".to_string();
+        let mut leads = vec![short, fake_lead("other")];
+        let agents = vec![fake_agent("abcd1234", "abcd1234-real"), fake_agent("other", "changed")];
+        assert!(reconcile_lead_ids(&agents, &mut leads).is_empty());
+        assert_eq!(leads[0].session_id, "abcd1234", "기존 보정은 이 상태를 지나친다");
+        assert_eq!(fill_missing_session_ids(&agents, &mut leads), vec![("abcd1234".to_string(), "abcd1234-real".to_string())]);
+        assert_eq!(leads[0].session_id, "abcd1234-real");
+        assert_eq!(leads[1].session_id, "other-session", "정상 기록은 건드리지 않는다");
+        assert!(fill_missing_session_ids(&agents, &mut leads).is_empty());
+    }
+
+    #[test]
+    fn an_ended_ghost_leaves_the_board_until_it_has_a_process_again() {
+        let ghost = AgentEntry { status: None, state: Some("blocked".to_string()), ..fake_agent("g1", "s1") };
+        let live = AgentEntry { pid: Some(5), status: Some("idle".to_string()), ..ghost.clone() };
+        let mut ended = HashMap::from([("g1".to_string(), 100)]);
+        assert_eq!(drop_ended_ghosts(vec![ghost.clone(), fake_agent("g2", "s2")], &mut ended, 200).len(), 1, "끝내지 않은 유령은 그대로 보인다");
+        assert_eq!(drop_ended_ghosts(vec![live.clone()], &mut ended, 50).len(), 1);
+        assert!(ended.contains_key("g1"), "끝내기 전에 조회한 목록으로 표시를 지우지 않는다");
+        assert_eq!(drop_ended_ghosts(vec![live], &mut ended, 200).len(), 1);
+        assert!(ended.is_empty());
+    }
+
+    #[test]
+    fn a_leads_project_name_does_not_change_when_it_enters_a_worktree() {
+        let mut lead = fake_lead("wt-lead");
+        lead.target_dir = std::env::temp_dir().join("my-repo").to_string_lossy().to_string();
+        let mut agent = fake_agent("wt-lead", "wt-lead-session");
+        agent.cwd = std::env::temp_dir().join("my-repo").join(".claude").join("worktrees").join("feature-x").to_string_lossy().to_string();
+        assert_eq!(build_row(agent.clone(), Some(&lead), None).project_name, "my-repo");
+        assert_eq!(build_lead_record_row(&lead, true).project_name, "my-repo");
+        assert_eq!(build_row(agent, None, Some(&fake_member("wt-lead", "l", None, 1))).project_name, "feature-x", "팀원은 지금처럼 작업 폴더 이름");
+    }
+
+    #[test]
+    fn the_topic_line_never_repeats_the_label() {
+        let jobs = temp_members_dir("topic");
+        fs::create_dir_all(jobs.join("j1")).unwrap();
+        fs::write(jobs.join("j1").join("state.json"), r#"{"respawnFlags":["--name","옛 이름표"]}"#).unwrap();
+        let mut lead = fake_lead("j1");
+        let named = |n: &str| AgentEntry { name: Some(n.to_string()), ..fake_agent("j1", "s") };
+        let show = |a: AgentEntry, l: Option<&LeadRecord>| with_topic_as_name(a, l, &jobs, &|_, _| Some("결제 오류 수정".to_string())).name;
+        assert_eq!(show(named("가짜 팀장"), Some(&lead)).as_deref(), Some("결제 오류 수정"));
+        assert_eq!(show(named("옛 이름표"), Some(&lead)).as_deref(), Some("결제 오류 수정"), "띄운 뒤 이름표를 바꿔도 옛 이름표를 주제로 보이지 않는다");
+        assert_eq!(show(named("자동 제목"), Some(&lead)).as_deref(), Some("자동 제목"));
+        lead.label = None;
+        assert_eq!(show(named("자동 제목"), Some(&lead)).as_deref(), Some("자동 제목"));
+        assert_eq!(show(named("tm-1"), None).as_deref(), Some("tm-1"));
+        let _ = fs::remove_dir_all(&jobs);
+    }
+
     // cleanupStaleMembers(B-5) — 살아있으면 절대 안 지우고, 방금 등록된 건 부재해도 유예 안이라
     // 안 지우고, 오래전에 등록됐고 처음 못 잡힌 시각 이후 MEMBER_MISS_GRACE_MS가 지난 것만 지운다.
     #[test]
@@ -984,11 +1118,11 @@ mod tests {
         let now = 10_000_000i64;
 
         let present = fake_member("present-member", "lead-1", None, 0);
-        register_member_in(&dir, &present);
+        register_member_in(&dir, &present).unwrap();
         let fresh = fake_member("fresh-member", "lead-1", None, now); // 방금 생성됨
-        register_member_in(&dir, &fresh);
+        register_member_in(&dir, &fresh).unwrap();
         let expired = fake_member("expired-member", "lead-1", None, 0); // 오래전 생성
-        register_member_in(&dir, &expired);
+        register_member_in(&dir, &expired).unwrap();
 
         let members = vec![present.clone(), fresh.clone(), expired.clone()];
         let mut agent_id_set: HashSet<String> = HashSet::new();

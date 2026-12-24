@@ -21,7 +21,7 @@
 // 지점을 새로 추가할 때는 반드시 이 헬퍼를 거쳐야 하고, load_leads()/save_leads()를 직접 짝지어
 // 쓰면 안 된다.
 
-use crate::agents_json::{fetch_agents_typed_async, fetch_agents_typed_strict};
+use crate::agents_json::{fetch_agents_typed_async, fetch_agents_typed_strict, AgentEntry};
 use crate::board_state::{migrate_last_known_live_lead_row, state, ResumeRetryStatus};
 use crate::claude_bg_output::{extract_backgrounded_id, extract_started_copy_id};
 use crate::claude_readiness::{check_directory_claude_ready, claude_not_ready_message};
@@ -141,19 +141,254 @@ pub async fn check_claude_binary_once() {
 // 명시적으로 끼워 넣고서야 argv에 싣는다 — 문자열 join은 절대 하지 않는다.
 // ---------------------------------------------------------------------------------------------
 
-fn best_effort_stop(id: &str) {
-    let mut cmd = Command::new("claude");
-    cmd.args(["stop", id]);
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
-    hide_console_window(&mut cmd);
-    // fire-and-forget — 실패해도(child.spawn 자체가 실패해도) 호출부는 어차피 실패로 반환한다.
-    if let Err(e) = cmd.spawn() {
-        eprintln!("[run_claude_bg] 복사본({id}) 정리 시도 자체가 실패했습니다(best-effort라 무시): {e}");
+/// `claude --bg`를 부르는 목적 — "복사본을 시작했다"는 응답과 응답 없음을 어떻게 다룰지가 목적마다 다르다.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BgPurpose {
+    /// 새 세션.
+    Fresh,
+    /// 다른 대화를 복사해 오기(원본이 살아 있으면 복사본이 생기는 것이 정상이다).
+    Fork,
+    /// 멈춘 세션을 같은 짧은 id로 이어하기. 복사본은 원치 않는 결과다.
+    Resume { expected_id: String },
+}
+
+/// 실행 한 번의 결과(뒷정리 전).
+#[derive(Debug, Clone, PartialEq)]
+enum BgExit {
+    Started(String),
+    Copied(String),
+    /// 세션이 떴는지 알 수 없다(응답 없음, 또는 정상 종료했는데 id를 못 읽음).
+    Unconfirmed(BgFailure),
+    Failed(BgFailure),
+}
+
+/// 세션을 띄우지 못한 이유 — 바로 실패한 것과 시간 초과를 구분해 안내한다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BgFailure {
+    TimedOut,
+    /// 정상 종료했지만 세션 id를 확인하지 못했다.
+    NoId,
+    /// 오류로 끝났다(종료 코드).
+    Exited(Option<i32>),
+    /// claude를 실행조차 못 했다.
+    NotStarted,
+}
+
+impl BgFailure {
+    /// 사용자에게 보여 줄 한두 문장. 세션이 떠 있을 가능성이 있을 때만 확인을 부탁한다 — 확신할 수 없는 세션은 앱이 끄지 않는다.
+    pub fn describe(&self) -> String {
+        const MAY_BE_RUNNING: &str = "세션이 늦게 떴을 수도 있으니, 세션 정리 탭에 모르는 세션이 있으면 확인해 주세요.";
+        match self {
+            BgFailure::TimedOut => format!("claude --bg가 {}초 안에 응답하지 않았습니다. {MAY_BE_RUNNING}", RUN_CLAUDE_TIMEOUT_MS / 1000),
+            BgFailure::NoId => format!("claude --bg가 끝났지만 새 세션의 id를 확인하지 못했습니다. {MAY_BE_RUNNING}"),
+            BgFailure::Exited(Some(code)) => format!("claude --bg가 세션을 만들지 못하고 오류로 끝났습니다(종료 코드 {code})."),
+            BgFailure::Exited(None) => "claude --bg가 세션을 만들지 못하고 중단됐습니다.".to_string(),
+            BgFailure::NotStarted => "claude를 실행하지 못했습니다.".to_string(),
+        }
     }
 }
 
-pub(crate) fn run_claude_bg_blocking(flags: &[String], prompt: &str, cwd: &str) -> Option<String> {
+/// 응답을 못 받은 실행이 만든 세션을 알아보는 표식. 실행마다 무작위 값이 들어 있는 것만 쓴다.
+/// (`--session-id`는 --bg에서 무시되고, 팀장의 --name은 사용자가 붙인 이름표라 고유하지 않다.)
+#[derive(Debug, Clone, PartialEq)]
+enum LaunchMarker {
+    /// 앱이 붙인 `tm-<무작위>` 이름
+    Name(String),
+    /// 토큰이나 실행 번호가 들어 있는 --mcp-config 값
+    McpConfig(serde_json::Value),
+}
+
+fn flag_value<'a>(flags: &'a [String], name: &str) -> Option<&'a str> {
+    let pos = flags.iter().position(|f| f == name)?;
+    flags.get(pos + 1).map(String::as_str)
+}
+
+fn launch_marker(flags: &[String]) -> Option<LaunchMarker> {
+    if let Some(name) = flag_value(flags, "--name").filter(|n| n.starts_with(crate::session_name::MEMBER_NAME_PREFIX)) {
+        return Some(LaunchMarker::Name(name.to_string()));
+    }
+    let config = flag_value(flags, "--mcp-config")?;
+    let unique = config.contains("Bearer ") || config.contains(crate::lead_lifecycle::LAUNCH_ID_ENV);
+    if !unique {
+        return None;
+    }
+    serde_json::from_str(config).ok().map(LaunchMarker::McpConfig)
+}
+
+/// 표식이 정확히 일치하는, 지금 목록에 있는 백그라운드 세션들.
+fn sessions_with_marker(jobs_dir: &std::path::Path, agents: &[AgentEntry], marker: &LaunchMarker) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|a| a.kind == "background")
+        .filter_map(|a| a.id.as_deref().map(|id| (id, a)))
+        .filter(|(id, a)| match marker {
+            LaunchMarker::Name(name) => a.name.as_deref() == Some(name.as_str()),
+            LaunchMarker::McpConfig(config) => crate::session_model::respawn_flag_in(jobs_dir, id, "--mcp-config")
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_some_and(|saved| saved == *config),
+        })
+        .map(|(id, _)| id.to_string())
+        .collect()
+}
+
+/// 실행 결과를 정리할 때 바깥에 하는 일(시험에서 바꿔 끼운다).
+struct SettlePorts<'a> {
+    agents: &'a dyn Fn() -> Result<Vec<AgentEntry>, String>,
+    /// 멈추고 목록에서 사라진 것까지 확인했으면 true
+    stop: &'a dyn Fn(&str) -> bool,
+    sleep: &'a dyn Fn(Duration),
+    jobs_dir: std::path::PathBuf,
+}
+
+/// 응답을 못 받았을 때 세션 목록을 다시 보는 간격.
+const UNCONFIRMED_LOOK_DELAYS_MS: [u64; 3] = [0, 1000, 2000];
+
+fn settle_bg(ports: &SettlePorts, purpose: &BgPurpose, marker: Option<&LaunchMarker>, exit: BgExit) -> Option<String> {
+    let exit = match (exit, purpose) {
+        // 문구가 달라 복사본임을 못 알아봤어도 id가 다르면 복사본이다.
+        (BgExit::Started(id), BgPurpose::Resume { expected_id }) if id != *expected_id => BgExit::Copied(id),
+        (other, _) => other,
+    };
+    match exit {
+        BgExit::Started(id) => Some(id),
+        BgExit::Copied(id) if *purpose == BgPurpose::Fork => Some(id),
+        BgExit::Copied(id) => {
+            // stop 후 곧바로 resume하면 daemon이 원본 정리를 아직 못 끝냈을 수 있고, 그러면 원본을 잇는 대신 복사본을 만든다(A-1/A-2).
+            log_critical(&format!("[run_claude_bg] 원본을 잇지 못하고 복사본({id})이 새로 생겼습니다 — 원치 않는 복사본이라 정리하고 실패로 처리합니다."));
+            discard_copy(ports.stop, &id);
+            None
+        }
+        BgExit::Failed(_) => None,
+        BgExit::Unconfirmed(_) => {
+            for delay in UNCONFIRMED_LOOK_DELAYS_MS {
+                (ports.sleep)(Duration::from_millis(delay));
+                let Ok(agents) = (ports.agents)() else { continue };
+                let found = match purpose {
+                    // 부르기 전에 멈춘 것을 확인한 세션이다 — 지금 프로세스가 있으면 방금 실행이 깨운 것이다.
+                    BgPurpose::Resume { expected_id } => {
+                        agents.iter().filter(|a| a.id.as_deref() == Some(expected_id.as_str()) && !is_ghost_agent(a)).filter_map(|a| a.id.clone()).collect()
+                    }
+                    _ => marker.map(|m| sessions_with_marker(&ports.jobs_dir, &agents, m)).unwrap_or_default(),
+                };
+                if let [id] = found.as_slice() {
+                    log_critical(&format!("[run_claude_bg] 응답은 못 받았지만 이번 실행으로 뜬 세션({id})을 목록에서 확인해 이어받습니다."));
+                    return Some(id.clone());
+                }
+            }
+            log_critical("[run_claude_bg] 이번 실행으로 세션이 떴는지 확인하지 못했습니다. 다른 세션을 끌 위험이 있어 아무것도 정지하지 않았으니, 세션 정리 탭에 모르는 세션이 남아 있으면 확인해 주세요.");
+            None
+        }
+    }
+}
+
+/// CLI가 방금 만들었다고 알려 준 복사본을 정지한다. 정지가 확인되지 않으면 사용자가 정리할 수 있게 id를 남긴다.
+fn discard_copy(stop: &dyn Fn(&str) -> bool, id: &str) -> bool {
+    let stopped = stop(id) || stop(id);
+    if !stopped {
+        log_critical(&format!("[run_claude_bg] 복사본({id})을 정지하지 못했습니다 — 세션 정리 탭에서 종료해 주세요."));
+    }
+    stopped
+}
+
+/// 멈추고, 목록에서 사라졌는지까지 확인한다(blocking).
+fn stop_and_confirm_blocking(id: &str) -> bool {
+    let exited_cleanly = stop_session_blocking(id);
+    match crate::agents_json::fetch_agents_result() {
+        Ok(agents) => {
+            let still_alive = agents.iter().any(|a| a.id.as_deref() == Some(id));
+            if still_alive {
+                eprintln!("[stop_session] claude stop {id} 이후에도 agents 목록에 여전히 남아있습니다 — 정지 실패로 간주합니다.");
+            }
+            exited_cleanly && !still_alive
+        }
+        Err(e) => {
+            eprintln!("[stop_session] claude stop {id} 이후 생존 여부 확인 자체가 실패했습니다 — 안전을 위해 정지 실패로 간주합니다: {e}");
+            false
+        }
+    }
+}
+
+/// 결과를 기다리지 않고 복사본을 정리한다.
+fn discard_copy_in_background(id: &str) {
+    let id = id.to_string();
+    std::thread::spawn(move || discard_copy(&stop_and_confirm_blocking, &id));
+}
+
+const STDOUT_KEEP_BYTES: usize = 64 * 1024;
+const STDERR_KEEP_BYTES: usize = 4 * 1024;
+const LOG_EXCERPT_CHARS: usize = 600;
+/// 프로세스가 끝난 뒤 남은 출력을 기다리는 상한 — 데몬이 파이프를 물려받아 닫지 않아도 멈추지 않게 한다.
+const DRAIN_WAIT: Duration = Duration::from_secs(3);
+
+/// 파이프를 끝까지 비우면서(안 비우면 자식이 멈춘다) 마지막 `keep`바이트만 보관한다.
+struct Drain {
+    tail: Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn start(mut source: impl Read + Send + 'static, keep: usize) -> Self {
+        let tail = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let shared = tail.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = source.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut tail = shared.lock().unwrap_or_else(|e| e.into_inner());
+                tail.extend_from_slice(&chunk[..n]);
+                let extra = tail.len().saturating_sub(keep);
+                tail.drain(..extra);
+            }
+            let _ = tx.send(());
+        });
+        Drain { tail, done }
+    }
+
+    fn finish(self) -> String {
+        let _ = self.done.recv_timeout(DRAIN_WAIT);
+        String::from_utf8_lossy(&self.tail.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    }
+}
+
+const SECRET_WINDOW: usize = 12;
+
+/// CLI 출력을 로그에 남길 수 있게 다듬는다 — 우리가 넘긴 지시문·MCP 설정과 겹치는 부분, 토큰처럼 생긴 값을 가리고 끝부분만 남긴다.
+fn loggable_output(raw: &str, private: &[&str]) -> String {
+    use std::collections::HashSet;
+    static TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let token = TOKEN.get_or_init(|| regex::Regex::new(r"(?i)bearer\s+\S+|sk-ant-\S+|[0-9a-f]{32,}").expect("고정 패턴"));
+    let clean = crate::claude_bg_output::strip_ansi(raw);
+    let text: Vec<char> = token.replace_all(&clean, "[가림]").split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    let mut hidden = vec![false; text.len()];
+    for secret in private {
+        let secret: Vec<char> = secret.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+        let width = SECRET_WINDOW.min(secret.len());
+        if width < 2 {
+            continue;
+        }
+        let windows: HashSet<&[char]> = secret.windows(width).collect();
+        for (i, w) in text.windows(width).enumerate() {
+            if windows.contains(w) {
+                hidden[i..i + width].fill(true);
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, c) in text.iter().enumerate() {
+        if !hidden[i] {
+            out.push(*c);
+        } else if i == 0 || !hidden[i - 1] {
+            out.push_str("[가림]");
+        }
+    }
+    let skip = out.chars().count().saturating_sub(LOG_EXCERPT_CHARS);
+    out.chars().skip(skip).collect()
+}
+
+fn run_bg_process(program: &str, flags: &[String], prompt: &str, cwd: &str, timeout: Duration) -> BgExit {
     // I-1: `--`를 배열의 한 원소로 명시적으로 끼워 넣는다 — --allowedTools/--mcp-config 같은
     // 가변인자 플래그 바로 뒤에 구분자 없이 prompt를 붙이면 CLI가 prompt 전체를 "허용할 도구 이름
     // 하나 더"로 먹어버린다(실측 확인, 2026-09-18).
@@ -161,7 +396,7 @@ pub(crate) fn run_claude_bg_blocking(flags: &[String], prompt: &str, cwd: &str) 
     args.push("--");
     args.push(prompt);
 
-    let mut cmd = Command::new("claude");
+    let mut cmd = Command::new(program);
     cmd.args(&args);
     cmd.current_dir(cwd);
     // 표준 입력은 비워 둔다 — 팀원 생성 MCP 서버(mcp_server.rs) 안에서는 이 프로세스의 표준 입력이 MCP 프로토콜 파이프라서, 물려받으면 자식이 그 입력을 읽거나 기다린다.
@@ -176,65 +411,71 @@ pub(crate) fn run_claude_bg_blocking(flags: &[String], prompt: &str, cwd: &str) 
         Ok(c) => c,
         Err(e) => {
             log_critical(&format!("[run_claude_bg] claude 프로세스를 실행하지 못했습니다: {e}"));
-            return None;
+            return BgExit::Failed(BgFailure::NotStarted);
         }
     };
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-    });
+    let stdout = Drain::start(child.stdout.take().expect("stdout piped"), STDOUT_KEEP_BYTES);
+    let stderr = Drain::start(child.stderr.take().expect("stderr piped"), STDERR_KEEP_BYTES);
+    let private = [prompt, flag_value(flags, "--mcp-config").unwrap_or("")];
 
-    match child.wait_timeout(Duration::from_millis(RUN_CLAUDE_TIMEOUT_MS as u64)) {
-        Ok(Some(_status)) => {
-            let out_bytes = stdout_reader.join().unwrap_or_default();
-            let _ = stderr_reader.join();
-            let out = String::from_utf8_lossy(&out_bytes).into_owned();
-
-            // stop 후 곧바로 resume하면 daemon이 원본 정리를 아직 못 끝냈을 수 있고, 그러면
-            // 원본을 잇는 대신 복사본을 만들어버린다(A-1/A-2) — 이 마커가 있으면 원치 않는
-            // 복사본이므로 곧바로(best-effort로) 정리하고 실패로 반환한다.
+    match child.wait_timeout(timeout) {
+        Ok(Some(status)) => {
+            let out = stdout.finish();
             if let Some(copy_id) = extract_started_copy_id(&out) {
-                log_critical(&format!(
-                    "[run_claude_bg] daemon이 아직 원본을 정리하지 못해 복사본({copy_id})을 새로 만들었습니다 — 원치 않는 복사본이라 정리하고 실패로 처리합니다(재시도로 이어짐)."
-                ));
-                best_effort_stop(&copy_id);
-                return None;
+                return BgExit::Copied(copy_id);
             }
-            let id = extract_backgrounded_id(&out);
-            if id.is_none() {
-                log_critical(&format!("[run_claude_bg] claude stdout에서 \"backgrounded\" 마커를 찾지 못했습니다. 원문: {out}"));
+            if let Some(id) = extract_backgrounded_id(&out) {
+                return BgExit::Started(id);
             }
-            id
+            log_critical(&format!(
+                "[run_claude_bg] claude가 세션 id를 알려 주지 않고 끝났습니다(종료 코드 {:?}). 오류 출력: {} / 출력: {}",
+                status.code(),
+                loggable_output(&stderr.finish(), &private),
+                loggable_output(&out, &private)
+            ));
+            if status.success() { BgExit::Unconfirmed(BgFailure::NoId) } else { BgExit::Failed(BgFailure::Exited(status.code())) }
         }
         Ok(None) => {
-            log_critical(&format!("[run_claude_bg] claude 프로세스가 응답 없이 대기 중이라 강제 종료합니다. cwd={cwd} 인자 수={}", args.len()));
             let _ = child.kill();
             let _ = child.wait();
-            None
+            log_critical(&format!(
+                "[run_claude_bg] claude 프로세스가 응답 없이 대기 중이라 강제 종료합니다. cwd={cwd} 인자 수={} 오류 출력: {}",
+                args.len(),
+                loggable_output(&stderr.finish(), &private)
+            ));
+            BgExit::Unconfirmed(BgFailure::TimedOut)
         }
         Err(e) => {
             log_critical(&format!("[run_claude_bg] claude 대기 실패: {e}"));
-            None
+            BgExit::Unconfirmed(BgFailure::NoId)
         }
     }
 }
 
+pub(crate) fn run_claude_bg_blocking(purpose: &BgPurpose, flags: &[String], prompt: &str, cwd: &str) -> Result<String, BgFailure> {
+    let exit = run_bg_process("claude", flags, prompt, cwd, Duration::from_millis(RUN_CLAUDE_TIMEOUT_MS as u64));
+    let ports = SettlePorts {
+        agents: &crate::agents_json::fetch_agents_result,
+        stop: &stop_and_confirm_blocking,
+        sleep: &std::thread::sleep,
+        jobs_dir: crate::paths::jobs_dir(),
+    };
+    let failure = match &exit {
+        BgExit::Unconfirmed(f) | BgExit::Failed(f) => *f,
+        BgExit::Started(_) | BgExit::Copied(_) => BgFailure::NoId,
+    };
+    settle_bg(&ports, purpose, launch_marker(flags).as_ref(), exit).ok_or(failure)
+}
+
 /// runClaudeBg(main.ts)와 동일. blocking 프로세스 spawn/wait(최대 RUN_CLAUDE_TIMEOUT_MS=45초)을
 /// spawn_blocking으로 감싼다(위 파일 상단 지침 1).
-pub async fn run_claude_bg(flags: Vec<String>, prompt: String, cwd: String) -> Option<String> {
+pub async fn run_claude_bg(purpose: BgPurpose, flags: Vec<String>, prompt: String, cwd: String) -> Result<String, BgFailure> {
     check_claude_binary_once().await;
-    tokio::task::spawn_blocking(move || run_claude_bg_blocking(&flags, &prompt, &cwd))
+    tokio::task::spawn_blocking(move || run_claude_bg_blocking(&purpose, &flags, &prompt, &cwd))
         .await
         .unwrap_or_else(|e| {
             eprintln!("[run_claude_bg] claude spawn 태스크가 panic했습니다(있어서는 안 되는 상황): {e}");
-            None
+            Err(BgFailure::NoId)
         })
 }
 
@@ -305,27 +546,30 @@ fn stop_session_blocking(id: &str) -> bool {
 
 /// stopSession(main.ts)과 동일. blocking 프로세스 spawn/wait을 spawn_blocking으로 감싼다.
 pub async fn stop_session(id: String) -> bool {
-    let id_for_blocking = id.clone();
-    let exited_cleanly = tokio::task::spawn_blocking(move || stop_session_blocking(&id_for_blocking))
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("[stop_session] claude stop 태스크가 panic했습니다(있어서는 안 되는 상황): {e}");
-            false
-        });
+    tokio::task::spawn_blocking(move || stop_and_confirm_blocking(&id)).await.unwrap_or_else(|e| {
+        eprintln!("[stop_session] claude stop 태스크가 panic했습니다(있어서는 안 되는 상황): {e}");
+        false
+    })
+}
 
-    match fetch_agents_typed_strict().await {
-        Ok(agents) => {
-            let still_alive = agents.iter().any(|a| a.id.as_deref() == Some(id.as_str()));
-            if still_alive {
-                eprintln!("[stop_session] claude stop {id} 이후에도 agents 목록에 여전히 남아있습니다 — 정지 실패로 간주합니다.");
-            }
-            exited_cleanly && !still_alive
+/// 세션이 확실히 돌고 있지 않게 만든다 — 정지하거나, 정지할 프로세스가 원래 없는 유령 항목임을 확인하면 true.
+/// 재시작·작업 종료·긴급 중지·이어하기·팀원 정리가 모두 이 판정을 쓴다.
+pub async fn ensure_stopped(id: String) -> bool {
+    ensure_stopped_with(&id, |id| Box::pin(stop_session(id)), |id| Box::pin(async move { has_no_live_process(&id).await })).await
+}
+
+async fn ensure_stopped_with(id: &str, stop: impl Fn(String) -> BoxFuture<bool>, no_process: impl Fn(String) -> BoxFuture<bool>) -> bool {
+    for _ in 0..2 {
+        if stop(id.to_string()).await {
+            return true;
         }
-        Err(e) => {
-            eprintln!("[stop_session] claude stop {id} 이후 생존 여부 확인 자체가 실패했습니다 — 안전을 위해 정지 실패로 간주합니다: {e}");
-            false
+        if no_process(id.to_string()).await {
+            crate::board_state::mark_ghost_ended(id);
+            log_critical(&format!("[ensure_stopped] {id} 정지 명령은 실패했지만 실행 중인 프로세스가 없는 항목이라 멈춘 것으로 봅니다."));
+            return true;
         }
     }
+    false
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -340,9 +584,9 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 #[derive(Clone)]
 struct ResumePorts {
-    // run_claude_bg(flags, prompt, cwd) 상당 — "started a copy" 감지/정리까지 포함된 결과를
+    // run_claude_bg(이어할 짧은 id, flags, prompt, cwd) 상당 — "started a copy" 감지/정리까지 포함된 결과를
     // 그대로 흉내 낸다.
-    run_claude_bg: Arc<dyn Fn(Vec<String>, String, String) -> BoxFuture<Option<String>> + Send + Sync>,
+    run_claude_bg: Arc<dyn Fn(String, Vec<String>, String, String) -> BoxFuture<Option<String>> + Send + Sync>,
     // candidate 짧은 id가 지금 agents 목록에 살아있는지 — fetchAgentsStrict 상당(Err면 조회 자체 실패).
     agents_alive: Arc<dyn Fn(String) -> BoxFuture<Result<bool, String>> + Send + Sync>,
     // resumeOnce가 id 불일치(포크)를 감지했을 때의 best-effort 정리(`claude stop <copyId>`).
@@ -353,7 +597,7 @@ struct ResumePorts {
 
 fn real_ports() -> ResumePorts {
     ResumePorts {
-        run_claude_bg: Arc::new(|flags, prompt, cwd| Box::pin(run_claude_bg(flags, prompt, cwd))),
+        run_claude_bg: Arc::new(|expected_id, flags, prompt, cwd| Box::pin(async move { run_claude_bg(BgPurpose::Resume { expected_id }, flags, prompt, cwd).await.ok() })),
         agents_alive: Arc::new(|id| {
             Box::pin(async move {
                 fetch_agents_typed_strict()
@@ -361,7 +605,7 @@ fn real_ports() -> ResumePorts {
                     .map(|agents| agents.iter().any(|a| a.id.as_deref() == Some(id.as_str())))
             })
         }),
-        cleanup_fork: Arc::new(|id| best_effort_stop(&id)),
+        cleanup_fork: Arc::new(|id| discard_copy_in_background(&id)),
         schedule_healing: Arc::new(|internal_id, current, message, candidate_id| {
             schedule_background_resume_healing(internal_id, current, message, candidate_id);
         }),
@@ -380,7 +624,7 @@ async fn resume_once_with_ports(
     // 경로와 정반대 요구사항이니 혼동하면 안 된다 — 그건 γ 범위).
     let flags = vec!["--bg".to_string(), "--resume".to_string(), current.session_id.clone()];
     let prompt = resolve_long_prompt(message);
-    let candidate_id = (ports.run_claude_bg)(flags, prompt, current.target_dir.clone()).await?;
+    let candidate_id = (ports.run_claude_bg)(current.id.clone(), flags, prompt, current.target_dir.clone()).await?;
     if candidate_id != current.id {
         log_critical(&format!(
             "[resumeLead] 팀장 {internal_id}의 resume 시도 {attempt}/{MAX_RESUME_ATTEMPTS}가 다른 짧은 id로 떴습니다\
@@ -585,10 +829,15 @@ async fn background_resume_healing_job(internal_id: String, current: LeadRecord,
 /// fetchAgents를 씀, strict가 아님).
 pub async fn find_session_id_by_short_id(short_id: &str) -> Option<String> {
     let agents = fetch_agents_typed_async().await;
-    agents.into_iter().find(|a| a.id.as_deref() == Some(short_id)).map(|a| a.session_id)
+    session_id_in(&agents, short_id)
 }
 
-/// findSessionIdByShortIdRetrying(main.ts)과 동일 — 800ms→1500ms, 총 3회(즉시 1회 포함).
+/// 목록에서 짧은 id의 sessionId. 아직 비어 있으면 없는 것으로 본다.
+pub(crate) fn session_id_in(agents: &[AgentEntry], short_id: &str) -> Option<String> {
+    agents.iter().find(|a| a.id.as_deref() == Some(short_id)).map(|a| a.session_id.clone()).filter(|s| !s.is_empty() && s != short_id)
+}
+
+/// findSessionIdByShortIdRetrying(main.ts)과 동일 — 800ms→1500ms, 총 3회(즉시 1회 포함). 목록에 끝내 없으면 데몬의 작업 기록에서 찾는다.
 pub async fn find_session_id_by_short_id_retrying(short_id: &str) -> Option<String> {
     if let Some(found) = find_session_id_by_short_id(short_id).await {
         return Some(found);
@@ -599,7 +848,7 @@ pub async fn find_session_id_by_short_id_retrying(short_id: &str) -> Option<Stri
             return Some(found);
         }
     }
-    None
+    crate::session_model::job_session_id(short_id)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -623,6 +872,10 @@ fn apply_resume_session_update(
     let Some(rec) = leads.iter_mut().find(|l| l.internal_id.as_deref() == Some(internal_id)) else {
         return false;
     };
+    if rec.lacks_session_id() {
+        // 짧은 id가 들어 있던 자리 — 호출부가 찾아낸 진짜 값으로 채운다.
+        rec.session_id = current_session_id.to_string();
+    }
     rec.id = new_id.to_string();
     match new_session_id {
         // 짧은 id가 stop 이전과 동일한데 sessionId만 달라진 조합은 정상 resume이라면 있을 수
@@ -658,23 +911,42 @@ fn apply_resume_session_update(
 // 프로세스가 없는 항목은 정지할 것도 포크될 것도 없다 — 정지 없이 --resume을 걸면 같은 짧은 id로
 // 깨어나는 것을 실측 확인했다. 반대로 살아있는(blocked 포함) 세션은 항상 pid와 status를 가진다 —
 // 과거 포크 사고(blocked 팀장에 stop이 실패한 채 resume)는 이쪽이라 반드시 계속 막아야 한다.
-fn is_ghost_agent(agent: &crate::agents_json::AgentEntry) -> bool {
+pub(crate) fn is_ghost_agent(agent: &AgentEntry) -> bool {
     agent.pid.is_none() && agent.status.is_none()
 }
 
-/// 목록에서 사라졌거나 유령 항목이면 true. 목록 조회 자체가 실패하면(확인 불가) fail-closed로 false.
+/// 막 뜨는 세션은 프로세스 정보가 아직 없을 수 있어, 시작한 지 이만큼 안 된 항목은 유령으로 보지 않는다.
+const GHOST_MIN_AGE_MS: i64 = 30_000;
+/// 데몬이 재시작하는 순간의 빈 정보를 "프로세스 없음"으로 읽지 않게, 이 간격으로 두 번 확인한다.
+const GHOST_RECHECK_MS: u64 = 1500;
+
+fn lacks_process(agents: &[AgentEntry], id: &str, now: i64) -> bool {
+    agents.iter().find(|a| a.id.as_deref() == Some(id)).map_or(true, |a| is_ghost_agent(a) && a.started_at.map_or(true, |t| now - t >= GHOST_MIN_AGE_MS))
+}
+
+/// 목록에서 사라졌거나 유령 항목이면 true(두 번 확인). 목록 조회 자체가 실패하면(확인 불가) fail-closed로 false.
 pub(crate) async fn has_no_live_process(id: &str) -> bool {
-    match fetch_agents_typed_strict().await {
-        Ok(agents) => agents.iter().find(|a| a.id.as_deref() == Some(id)).map_or(true, is_ghost_agent),
-        Err(_) => false,
+    has_no_live_process_with(id, || Box::pin(fetch_agents_typed_strict())).await
+}
+
+async fn has_no_live_process_with(id: &str, fetch: impl Fn() -> BoxFuture<Result<Vec<AgentEntry>, String>>) -> bool {
+    for i in 0..2 {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(GHOST_RECHECK_MS)).await;
+        }
+        match fetch().await {
+            Ok(agents) if lacks_process(&agents, id, crate::timing::now_ms()) => {}
+            _ => return false,
+        }
     }
+    true
 }
 
 /// resumeLead(main.ts)와 동일. 호출부(resume_lead_command)가 queue_lead_operation으로 감싸야
 /// 한다 — 이 함수 스스로는 직렬화를 강제하지 않는다(main.ts 원본과 같은 책임 분리).
 pub async fn resume_lead(internal_id: String, message: String) -> Option<String> {
     let leads = load_leads();
-    let current = leads.into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str()))?;
+    let mut current = leads.into_iter().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str()))?;
 
     let readiness = check_directory_claude_ready(&current.target_dir);
     if !readiness.ready {
@@ -684,31 +956,27 @@ pub async fn resume_lead(internal_id: String, message: String) -> Option<String>
 
     // fail-closed: 확인이 안 되면 "혹시 몰라 살아있다고 가정"하고 stop을 한 번 거친다(그렇지
     // 않으면 실제로 살아있는 세션에 곧장 --resume을 걸어 복사본이 생기는 사고로 이어진다).
-    let is_currently_live = match fetch_agents_typed_strict().await {
-        Ok(agents) => agents.iter().any(|a| a.id.as_deref() == Some(current.id.as_str())),
-        Err(_) => true,
-    };
+    let agents = fetch_agents_typed_strict().await;
+    let is_currently_live = agents.as_ref().map_or(true, |list| list.iter().any(|a| a.id.as_deref() == Some(current.id.as_str())));
+
+    if current.lacks_session_id() {
+        // 시작할 때 sessionId를 못 찾아 짧은 id가 대신 들어간 기록 — 짧은 id로는 이어할 수 없으므로 멈추기 전에 진짜 값을 찾는다.
+        let found = agents.as_ref().ok().and_then(|list| session_id_in(list, &current.id)).or_else(|| crate::session_model::job_session_id(&current.id));
+        let Some(sid) = found else {
+            log_critical(&format!("[resumeLead] 팀장 {internal_id}({})의 sessionId를 아직 알 수 없어 재개하지 않습니다(세션은 그대로 둡니다).", current.id));
+            return None;
+        };
+        crate::mcp_http::rebind_session(&current.id, &sid);
+        current.session_id = sid;
+    }
 
     if is_currently_live {
-        let mut stopped = stop_session(current.id.clone()).await;
-        if !stopped {
-            stopped = stop_session(current.id.clone()).await;
-        }
-        if !stopped {
-            // 정지 대상(실행 중인 프로세스)이 아예 없는 유령 항목이면 정지 실패는 포크 위험이 아니다 —
-            // is_ghost_agent 주석 참고. 프로세스가 있거나 확인이 안 되면 기존대로 중단한다.
-            if has_no_live_process(&current.id).await {
-                log_critical(&format!(
-                    "[resumeLead] 팀장 {internal_id}({}) 정지에는 실패했지만 실행 중인 프로세스가 없는 항목이라(pid/status 없음) 정지 없이 resume을 진행합니다.",
-                    current.id
-                ));
-            } else {
-                log_critical(&format!(
-                    "[resumeLead] 팀장 {internal_id}({}) 정지에 실패해 세션 포크 위험이 있어 resume을 중단합니다.",
-                    current.id
-                ));
-                return None;
-            }
+        if !ensure_stopped(current.id.clone()).await {
+            log_critical(&format!(
+                "[resumeLead] 팀장 {internal_id}({}) 정지에 실패해 세션 포크 위험이 있어 resume을 중단합니다.",
+                current.id
+            ));
+            return None;
         }
         // A-2: 정확한 방지 효과는 불확실하지만 해될 게 없는 짧은 유예(main.ts 주석과 동일한
         // 판단) — 진짜 안전장치는 아래 resume_spawn_with_retry의 크래시 감지+재시도다.
@@ -767,25 +1035,16 @@ pub async fn resume_member_with_model(id: &str, model: &str, message: &str) -> R
         return Err("이 팀원의 세션 정보를 찾지 못했습니다.".to_string());
     }
     if !ghost {
-        let mut stopped = stop_session(id.to_string()).await;
-        if !stopped {
-            stopped = stop_session(id.to_string()).await;
-        }
-        if !stopped && !has_no_live_process(id).await {
+        if !ensure_stopped(id.to_string()).await {
             return Err("팀원 세션을 정지하지 못해(세션 포크 위험) 모델 변경을 중단했습니다.".to_string());
         }
         tokio::time::sleep(Duration::from_millis(3000)).await;
     }
     crate::session_model::write_model_in(&crate::paths::jobs_dir(), id, model)?;
     let flags = vec!["--bg".to_string(), "--resume".to_string(), session_id];
-    let Some(candidate) = run_claude_bg(flags, resolve_long_prompt(message), cwd).await else {
-        return Err("팀원 세션을 재개하지 못했습니다 — 세션이 멈춘 채일 수 있으니 팀장에게 확인하세요.".to_string());
-    };
-    if candidate != id {
-        best_effort_stop(&candidate);
-        return Err("재개가 다른 세션(복사본)으로 떠서 정리했습니다. 잠시 후 다시 시도하세요.".to_string());
-    }
-    Ok(())
+    // 다른 id(복사본)로 뜨면 run_claude_bg가 정리하고 실패를 돌려준다.
+    let resumed = run_claude_bg(BgPurpose::Resume { expected_id: id.to_string() }, flags, resolve_long_prompt(message), cwd).await;
+    resumed.map(|_| ()).map_err(|_| "팀원 세션을 재개하지 못했습니다 — 세션이 멈춘 채일 수 있으니 팀장에게 확인하세요.".to_string())
 }
 
 /// send-to-lead 등 IPC 커맨드(서브청크 δ)가 resumeLead를 호출할 때 반드시 거쳐야 하는 진입점 —
@@ -857,6 +1116,181 @@ mod tests {
         assert!(!is_ghost_agent(&agent(None, Some("idle"), None)));
     }
 
+    fn listed(id: &str, name: Option<&str>, pid: Option<i64>) -> AgentEntry {
+        AgentEntry { id: Some(id.to_string()), name: name.map(str::to_string), pid, ..agent(None, None, None) }
+    }
+
+    /// settle_bg를 가짜 목록·정지로 돌리고 (결과, 정지를 시도한 id들)을 돌려준다.
+    fn settle(purpose: BgPurpose, marker: Option<LaunchMarker>, exit: BgExit, agents: Result<Vec<AgentEntry>, String>, stop_ok: bool, jobs: &std::path::Path) -> (Option<String>, Vec<String>) {
+        let stops = StdMutex::new(Vec::new());
+        let stop = |id: &str| {
+            stops.lock().unwrap().push(id.to_string());
+            stop_ok
+        };
+        let ports = SettlePorts { agents: &|| agents.clone(), stop: &stop, sleep: &|_| {}, jobs_dir: jobs.to_path_buf() };
+        let out = settle_bg(&ports, &purpose, marker.as_ref(), exit);
+        (out, stops.into_inner().unwrap())
+    }
+
+    #[test]
+    fn a_copy_is_the_goal_of_a_fork_but_unwanted_when_resuming() {
+        let none = std::path::Path::new("");
+        let copied = || BgExit::Copied("c0b1".to_string());
+        assert_eq!(settle(BgPurpose::Fork, None, copied(), Ok(vec![]), true, none), (Some("c0b1".to_string()), vec![]));
+        let resume = || BgPurpose::Resume { expected_id: "aaaa".to_string() };
+        assert_eq!(settle(resume(), None, copied(), Ok(vec![]), true, none), (None, vec!["c0b1".to_string()]));
+        // 복사본 문구를 못 알아봐도 id가 다르면 복사본이다
+        assert_eq!(settle(resume(), None, BgExit::Started("bbbb".to_string()), Ok(vec![]), true, none), (None, vec!["bbbb".to_string()]));
+        assert_eq!(settle(resume(), None, BgExit::Started("aaaa".to_string()), Ok(vec![]), true, none), (Some("aaaa".to_string()), vec![]));
+        // 정지가 확인되지 않으면 한 번 더 시도한다
+        assert_eq!(settle(resume(), None, copied(), Ok(vec![]), false, none).1.len(), 2);
+    }
+
+    #[test]
+    fn a_launch_without_an_answer_adopts_only_the_session_it_can_identify() {
+        let none = std::path::Path::new("");
+        let flags = |name: &str| vec!["--bg".to_string(), "--name".to_string(), name.to_string()];
+        let agents = Ok(vec![listed("a1", Some("tm-12345678"), Some(1)), listed("a2", Some("tm-1234567"), Some(2)), listed("a3", Some("결제"), Some(3))]);
+        let run = |marker, agents| settle(BgPurpose::Fresh, marker, BgExit::Unconfirmed(BgFailure::TimedOut), agents, true, none);
+        assert_eq!(run(launch_marker(&flags("tm-12345678")), agents.clone()), (Some("a1".to_string()), vec![]));
+        assert_eq!(launch_marker(&flags("결제")), None, "이름표는 고유하지 않다");
+        assert_eq!(run(None, agents), (None, vec![]), "알아볼 수 없으면 아무것도 끄지 않는다");
+        let twins = Ok(vec![listed("a1", Some("tm-x"), Some(1)), listed("a2", Some("tm-x"), Some(2))]);
+        assert_eq!(run(launch_marker(&flags("tm-x")), twins), (None, vec![]), "둘 이상이면 고르지 않는다");
+        assert_eq!(run(launch_marker(&flags("tm-x")), Err("조회 실패".to_string())), (None, vec![]));
+        assert_eq!(settle(BgPurpose::Fresh, launch_marker(&flags("tm-x")), BgExit::Failed(BgFailure::NotStarted), Ok(vec![listed("a1", Some("tm-x"), Some(1))]), true, none), (None, vec![]));
+    }
+
+    #[test]
+    fn a_lead_launch_is_identified_by_its_own_mcp_config() {
+        let jobs = std::env::temp_dir().join(format!("ctm-marker-{}", uuid::Uuid::new_v4()));
+        let config = |t: &str| format!(r#"{{"mcpServers":{{"team-monitor":{{"headers":{{"Authorization":"Bearer {t}"}}}}}}}}"#);
+        for (id, token) in [("a1", "one"), ("a2", "two")] {
+            std::fs::create_dir_all(jobs.join(id)).unwrap();
+            std::fs::write(jobs.join(id).join("state.json"), serde_json::json!({ "respawnFlags": ["--mcp-config", config(token)] }).to_string()).unwrap();
+        }
+        let marker = |t: &str| launch_marker(&["--name".to_string(), "결제".to_string(), "--mcp-config".to_string(), config(t)]);
+        let agents = || Ok(vec![listed("a1", Some("결제"), Some(1)), listed("a2", Some("결제"), Some(2))]);
+        assert_eq!(settle(BgPurpose::Fresh, marker("two"), BgExit::Unconfirmed(BgFailure::TimedOut), agents(), true, &jobs), (Some("a2".to_string()), vec![]));
+        assert_eq!(settle(BgPurpose::Fresh, marker("three"), BgExit::Unconfirmed(BgFailure::TimedOut), agents(), true, &jobs), (None, vec![]));
+        assert_eq!(launch_marker(&["--mcp-config".to_string(), r#"{"mcpServers":{}}"#.to_string()]), None, "모든 실행이 같은 설정은 표식이 아니다");
+        let _ = std::fs::remove_dir_all(&jobs);
+    }
+
+    #[test]
+    fn every_real_lead_launch_carries_a_marker() {
+        let stdio = crate::lead_lifecycle::build_member_spawn_cli_args();
+        assert!(launch_marker(&stdio).is_some());
+        assert_ne!(launch_marker(&stdio), launch_marker(&crate::lead_lifecycle::build_member_spawn_cli_args()));
+    }
+
+    #[test]
+    fn a_slow_resume_is_adopted_when_the_same_session_is_running_again() {
+        let none = std::path::Path::new("");
+        let resume = BgPurpose::Resume { expected_id: "aaaa".to_string() };
+        let run = |agents| settle(resume.clone(), None, BgExit::Unconfirmed(BgFailure::TimedOut), Ok(agents), true, none);
+        assert_eq!(run(vec![listed("aaaa", None, Some(1))]), (Some("aaaa".to_string()), vec![]));
+        assert_eq!(run(vec![listed("aaaa", None, None)]), (None, vec![]), "프로세스 없는 유령은 깨어난 것이 아니다");
+        assert_eq!(run(vec![listed("bbbb", None, Some(1))]), (None, vec![]));
+    }
+
+    /// 진짜 claude 대신 돌릴 짧은 스크립트.
+    fn script(tag: &str, windows: &str, unix: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("ctm-bg-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(if cfg!(windows) { "fake.cmd" } else { "fake.sh" });
+        std::fs::write(&path, if cfg!(windows) { format!("@echo off\r\n{}\r\n", windows.replace('\n', "\r\n")) } else { format!("#!/bin/sh\n{unix}\n") }).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let program = path.to_string_lossy().to_string();
+        (dir, program)
+    }
+
+    #[test]
+    fn a_flood_of_error_output_does_not_block_the_launch() {
+        let line = "x".repeat(200);
+        let (dir, program) = script(
+            "flood",
+            &format!("for /L %%i in (1,1,1500) do echo {line} 1>&2\necho backgrounded : abc123"),
+            &format!("i=0; while [ $i -lt 1500 ]; do echo {line} >&2; i=$((i+1)); done\necho 'backgrounded : abc123'"),
+        );
+        assert_eq!(run_bg_process(&program, &[], "p", &dir.to_string_lossy(), Duration::from_secs(30)), BgExit::Started("abc123".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_silent_launch_times_out_without_hanging_on_inherited_pipes() {
+        let (dir, program) = script("slow", "ping -n 12 127.0.0.1", "sleep 12");
+        let started = std::time::Instant::now();
+        assert_eq!(run_bg_process(&program, &[], "p", &dir.to_string_lossy(), Duration::from_millis(500)), BgExit::Unconfirmed(BgFailure::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(9), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_status_separates_failed_from_unknown() {
+        let (dir, program) = script("fail", "echo boom 1>&2\nexit /b 3", "echo boom >&2; exit 3");
+        assert_eq!(run_bg_process(&program, &[], "p", &dir.to_string_lossy(), Duration::from_secs(20)), BgExit::Failed(BgFailure::Exited(Some(3))));
+        let (dir2, program) = script("odd", "echo hello", "echo hello");
+        assert_eq!(run_bg_process(&program, &[], "p", &dir2.to_string_lossy(), Duration::from_secs(20)), BgExit::Unconfirmed(BgFailure::NoId));
+        assert_eq!(run_bg_process("ctm-no-such-program", &[], "p", &dir2.to_string_lossy(), Duration::from_secs(20)), BgExit::Failed(BgFailure::NotStarted));
+        assert!(BgFailure::TimedOut.describe().contains("45초") && BgFailure::TimedOut.describe().contains("세션 정리"));
+        let failed = BgFailure::Exited(Some(3)).describe();
+        assert!(failed.contains("종료 코드 3") && !failed.contains("초 안에") && !failed.contains("세션 정리"), "{failed}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn logged_output_keeps_the_reason_but_not_our_secrets() {
+        let prompt = "결제 서버 비밀번호는 hunter2 이니 조용히 확인해라";
+        let config = r#"{"mcpServers":{"team-monitor":{"url":"http://127.0.0.1:47821/mcp"}}}"#;
+        let raw = format!("\x1b[31merror:\x1b[0m unknown option\nargs: {config} -- {prompt}\nAuthorization: Bearer abc.def token {}\nPlease run /login", "a1".repeat(32));
+        let out = loggable_output(&raw, &[prompt, config]);
+        assert!(out.contains("unknown option") && out.contains("Please run /login"), "{out}");
+        for hidden in ["hunter2", "비밀번호", "47821", "abc.def", "a1a1a1"] {
+            assert!(!out.contains(hidden), "{hidden}: {out}");
+        }
+        assert!(!loggable_output("잘린 비밀번호는 hunter2 이니 조", &[prompt]).contains("hunter2"), "일부만 찍혀도 가린다");
+        assert!(loggable_output(&"가 나 ".repeat(5000), &[]).chars().count() <= LOG_EXCERPT_CHARS);
+    }
+
+    #[test]
+    fn only_a_settled_ghost_or_a_missing_session_lacks_a_process() {
+        let ghost = |started: Option<i64>| AgentEntry { started_at: started, ..listed("g", None, None) };
+        assert!(lacks_process(&[], "g", 100_000));
+        assert!(lacks_process(&[ghost(Some(0))], "g", 100_000));
+        assert!(!lacks_process(&[ghost(Some(99_000))], "g", 100_000), "막 뜨는 세션일 수 있다");
+        assert!(!lacks_process(&[listed("g", None, Some(7))], "g", 100_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_moment_without_process_info_is_not_proof_of_death() {
+        let check = |answers: Vec<Result<Vec<AgentEntry>, String>>| async move {
+            let left = StdMutex::new(answers);
+            has_no_live_process_with("g", || {
+                let next = left.lock().unwrap().remove(0);
+                Box::pin(async move { next })
+            })
+            .await
+        };
+        let ghost = || Ok(vec![listed("g", None, None)]);
+        assert!(check(vec![ghost(), ghost()]).await);
+        assert!(!check(vec![ghost(), Ok(vec![listed("g", None, Some(7))])]).await);
+        assert!(!check(vec![ghost(), Err("조회 실패".to_string())]).await);
+        assert!(!check(vec![Err("조회 실패".to_string())]).await);
+    }
+
+    #[tokio::test]
+    async fn stopping_succeeds_for_a_ghost_and_fails_for_a_session_that_stays_alive() {
+        let run = |stop: bool, dead: bool| async move { ensure_stopped_with("ghost-x", |_| Box::pin(async move { stop }), |_| Box::pin(async move { dead })).await };
+        assert!(run(true, false).await);
+        assert!(!state().lock().unwrap().ended_ghosts.contains_key("ghost-x"));
+        assert!(!run(false, false).await, "살아 있는 세션을 멈춘 것으로 보면 안 된다");
+        assert!(run(false, true).await);
+        assert!(state().lock().unwrap().ended_ghosts.remove("ghost-x").is_some());
+    }
+
     fn fake_lead(internal_id: &str, id: &str, session_id: &str, target_dir: &str) -> LeadRecord {
         LeadRecord {
             id: id.to_string(),
@@ -887,7 +1321,7 @@ mod tests {
         let call_count = Arc::new(AtomicI64::new(0));
         let call_count_clone = call_count.clone();
         let ports = ResumePorts {
-            run_claude_bg: Arc::new(move |_flags, _prompt, _cwd| {
+            run_claude_bg: Arc::new(move |_id, _flags, _prompt, _cwd| {
                 call_count_clone.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Some("lead1".to_string()) })
             }),
@@ -910,7 +1344,7 @@ mod tests {
         let call_count = Arc::new(AtomicI64::new(0));
         let call_count_clone = call_count.clone();
         let ports = ResumePorts {
-            run_claude_bg: Arc::new(move |_flags, _prompt, _cwd| {
+            run_claude_bg: Arc::new(move |_id, _flags, _prompt, _cwd| {
                 let n = call_count_clone.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     if n == 0 {
@@ -941,7 +1375,7 @@ mod tests {
         let call_count = Arc::new(AtomicI64::new(0));
         let call_count_clone = call_count.clone();
         let ports = ResumePorts {
-            run_claude_bg: Arc::new(move |_flags, _prompt, _cwd| {
+            run_claude_bg: Arc::new(move |_id, _flags, _prompt, _cwd| {
                 call_count_clone.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { None })
             }),
@@ -966,7 +1400,7 @@ mod tests {
         let cleanup_called_with_clone = cleanup_called_with.clone();
         let ports = ResumePorts {
             // "started a copy" 문구를 놓쳤다고 가정 — run_claude_bg가 그냥 다른 짧은 id를 돌려준다.
-            run_claude_bg: Arc::new(|_flags, _prompt, _cwd| Box::pin(async { Some("forked-copy-id".to_string()) })),
+            run_claude_bg: Arc::new(|_id, _flags, _prompt, _cwd| Box::pin(async { Some("forked-copy-id".to_string()) })),
             agents_alive: Arc::new(|_id| Box::pin(async { Ok(true) })),
             cleanup_fork: Arc::new(move |id| {
                 *cleanup_called_with_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
@@ -988,7 +1422,7 @@ mod tests {
         let attempt_count = Arc::new(AtomicI64::new(0));
         let attempt_count_clone = attempt_count.clone();
         let ports = ResumePorts {
-            run_claude_bg: Arc::new(move |_flags, _prompt, _cwd| {
+            run_claude_bg: Arc::new(move |_id, _flags, _prompt, _cwd| {
                 attempt_count_clone.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Some("lead1".to_string()) })
             }),
@@ -1017,7 +1451,7 @@ mod tests {
         let attempt_count = Arc::new(AtomicI64::new(0));
         let attempt_count_clone = attempt_count.clone();
         let ports = ResumePorts {
-            run_claude_bg: Arc::new(move |_flags, _prompt, _cwd| {
+            run_claude_bg: Arc::new(move |_id, _flags, _prompt, _cwd| {
                 attempt_count_clone.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Some("estop-lead".to_string()) })
             }),
@@ -1038,7 +1472,7 @@ mod tests {
     async fn resume_retry_fails_closed_when_survival_check_itself_errors() {
         let _g = crate::board_state::test_global_lock();
         let ports = ResumePorts {
-            run_claude_bg: Arc::new(|_flags, _prompt, _cwd| Box::pin(async { Some("lead1".to_string()) })),
+            run_claude_bg: Arc::new(|_id, _flags, _prompt, _cwd| Box::pin(async { Some("lead1".to_string()) })),
             agents_alive: Arc::new(|_id| Box::pin(async { Err("agents --json 조회 실패".to_string()) })),
             cleanup_fork: Arc::new(|_id| {}),
             schedule_healing: noop_healing(),
@@ -1067,6 +1501,13 @@ mod tests {
         assert!(updated);
         assert_eq!(leads[0].id, "new-lead-id");
         assert_eq!(leads[0].session_id, "new-session");
+    }
+
+    #[test]
+    fn apply_resume_session_update_fills_a_short_id_placeholder() {
+        let mut leads = vec![fake_lead("internal-s", "lead1", "lead1", "C:\\fake")];
+        assert!(apply_resume_session_update(&mut leads, "internal-s", "lead1", "real-session", "lead1", None));
+        assert_eq!(leads[0].session_id, "real-session");
     }
 
     #[test]

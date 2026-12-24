@@ -58,6 +58,8 @@ pub struct BoardState {
     /// 긴급 중지로 의도적으로 멈춘 팀장의 짧은 id -> 멈춘 시각(ms). resume 직후의 생존 확인(크래시 감지)과 백그라운드 복구가 "13초 안에
     /// 사라졌다"를 비정상 종료로 오판해 같은 메시지로 다시 띄우는 것을 막는 데 쓴다.
     pub emergency_stopped_at: HashMap<String, i64>,
+    /// 정지하려 했더니 프로세스가 없던 세션의 짧은 id -> 그 시각(ms). 목록에는 계속 남아 있으므로, 보드가 떠 있는 것으로 보지 않게 기억한다.
+    pub ended_ghosts: HashMap<String, i64>,
 }
 
 impl BoardState {
@@ -75,12 +77,17 @@ impl BoardState {
             member_first_miss_at: HashMap::new(),
             last_member_status: HashMap::new(),
             emergency_stopped_at: HashMap::new(),
+            ended_ghosts: HashMap::new(),
         }
     }
 }
 
 /// 이 시간 안에 긴급 중지된 팀장이 "사라졌다"면 크래시가 아니라 의도적 중지로 본다(RESUME_SETTLE_CHECK_MS 13초보다 넉넉하게).
 pub const EMERGENCY_STOP_SUPPRESS_RETRY_MS: i64 = 30_000;
+
+pub fn mark_ghost_ended(short_id: &str) {
+    state().lock().unwrap_or_else(|e| e.into_inner()).ended_ghosts.insert(short_id.to_string(), crate::timing::now_ms());
+}
 
 pub fn mark_emergency_stopped(short_id: &str) {
     state().lock().unwrap_or_else(|e| e.into_inner()).emergency_stopped_at.insert(short_id.to_string(), crate::timing::now_ms());

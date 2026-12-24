@@ -24,7 +24,7 @@ use crate::logging::log_critical;
 use crate::long_prompt_guard::resolve_long_prompt;
 use crate::member_requests::{read_request_in, write_request_decision_in, MemberRequest};
 use crate::paths::pending_notices_path;
-use crate::resume::{resume_lead, stop_session};
+use crate::resume::resume_lead;
 use crate::session_registry::{load_leads, load_leads_from, update_leads_required_at, LeadRecord};
 use crate::timing::{now_ms, MAX_NOTICE_DELIVERY_ATTEMPTS};
 use serde::{Deserialize, Serialize};
@@ -799,7 +799,7 @@ fn real_decision_ports() -> DecisionPorts {
     DecisionPorts {
         requests_dir: crate::paths::requests_dir(),
         leads_path: crate::paths::leads_path(),
-        stop_member: Box::new(|id| Box::pin(async move { stop_session(id.clone()).await || crate::resume::has_no_live_process(&id).await })),
+        stop_member: Box::new(|id| Box::pin(crate::resume::ensure_stopped(id))),
         needs_trust: Box::new(|dir| !crate::claude_readiness::check_directory_claude_ready(dir).ready),
         deliver: Box::new(|internal_id, message| Box::pin(async move { resume_via_queue(internal_id, message).await.is_some() })),
     }

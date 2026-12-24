@@ -48,12 +48,17 @@
     },
     {
       "file": "resume.rs",
-      "code": "let mut stdout = child.stdout.take().expect(\"stdout piped\");",
+      "code": "let token = TOKEN.get_or_init(|| regex::Regex::new(r\"(?i)bearer\\s+\\S+|sk-ant-\\S+|[0-9a-f]{32,}\").expect(\"고정 패턴\"));",
+      "why": "고정 정규식 — 소스에 박힌 값이고, logged_output_keeps_the_reason_but_not_our_secrets 시험이 실제로 매칭해 유효성을 확인한다"
+    },
+    {
+      "file": "resume.rs",
+      "code": "let stdout = Drain::start(child.stdout.take().expect(\"stdout piped\"), STDOUT_KEEP_BYTES);",
       "why": "Stdio::piped()로 자식 프로세스를 만든 직전 줄에서 가져오는 핸들 — 항상 Some"
     },
     {
       "file": "resume.rs",
-      "code": "let mut stderr = child.stderr.take().expect(\"stderr piped\");",
+      "code": "let stderr = Drain::start(child.stderr.take().expect(\"stderr piped\"), STDERR_KEEP_BYTES);",
       "why": "Stdio::piped()로 자식 프로세스를 만든 직전 줄에서 가져오는 핸들 — 항상 Some"
     },
     {

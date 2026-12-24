@@ -93,7 +93,9 @@ pub(crate) fn restore_retired_members(members_dir: &Path, agents: &[AgentEntry],
                 continue;
             }
         }
-        register_member_in(members_dir, &rec);
+        if register_member_in(members_dir, &rec).is_err() {
+            continue; // 보관본을 남겨 두고 다음 갱신 때 다시 시도한다
+        }
         let _ = std::fs::remove_file(&path);
         members.push(rec);
     }
@@ -125,7 +127,7 @@ mod tests {
     #[test]
     fn archive_moves_file_instead_of_deleting_and_restore_brings_it_back() {
         let dir = tmp("roundtrip");
-        register_member_in(&dir, &member("548fd6ef", "c728206b", Some("548fd6ef-aaaa")));
+        register_member_in(&dir, &member("548fd6ef", "c728206b", Some("548fd6ef-aaaa"))).unwrap();
         assert!(archive_member_file(&dir, "548fd6ef"));
         assert!(!dir.join("548fd6ef.json").exists());
         assert!(retired_dir_for(&dir).join("548fd6ef.json").exists());
@@ -140,7 +142,7 @@ mod tests {
     #[test]
     fn archiving_an_old_file_is_not_purged_immediately() {
         let dir = tmp("oldmtime");
-        register_member_in(&dir, &member("cccc3333", "c728206b", None));
+        register_member_in(&dir, &member("cccc3333", "c728206b", None)).unwrap();
         let old = SystemTime::now() - Duration::from_secs(40 * 24 * 3600);
         let f = std::fs::OpenOptions::new().write(true).open(dir.join("cccc3333.json")).unwrap();
         f.set_modified(old).unwrap();
@@ -152,8 +154,8 @@ mod tests {
     #[test]
     fn restore_skips_when_lead_is_gone_or_session_differs_or_already_registered() {
         let dir = tmp("skips");
-        register_member_in(&dir, &member("aaaa1111", "gone-lead", None));
-        register_member_in(&dir, &member("bbbb2222", "c728206b", Some("bbbb2222-old")));
+        register_member_in(&dir, &member("aaaa1111", "gone-lead", None)).unwrap();
+        register_member_in(&dir, &member("bbbb2222", "c728206b", Some("bbbb2222-old"))).unwrap();
         assert!(archive_member_file(&dir, "aaaa1111") && archive_member_file(&dir, "bbbb2222"));
         let leads = [lead("c728206b")];
         let agents = [agent("aaaa1111", "x"), agent("bbbb2222", "bbbb2222-NEW")];
@@ -167,7 +169,7 @@ mod tests {
     #[test]
     fn restore_never_turns_a_lead_into_a_member() {
         let dir = tmp("lead");
-        register_member_in(&dir, &member("c728206b", "c728206b", None));
+        register_member_in(&dir, &member("c728206b", "c728206b", None)).unwrap();
         assert!(archive_member_file(&dir, "c728206b"));
         assert!(restore_retired_members(&dir, &[agent("c728206b", "s")], &[lead("c728206b")], Vec::new()).is_empty());
     }
