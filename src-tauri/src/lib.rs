@@ -30,7 +30,9 @@ mod notice_queue;
 mod path_fix;
 mod paths;
 mod resume;
+mod previous_sessions;
 mod session_history;
+mod session_lines;
 mod session_model;
 mod session_registry;
 mod env_check;
@@ -109,6 +111,8 @@ pub fn run() {
       git_diff::get_changed_files_command,
       git_diff::get_file_diff_command,
       transcript::get_lead_transcript_command,
+      previous_sessions::get_previous_sessions_command,
+      previous_sessions::get_previous_transcript_command,
       daemon_state::get_pending_choice_command,
       daemon_state::get_chat_unresolvable_detail_command,
       session_model::change_session_model_command,

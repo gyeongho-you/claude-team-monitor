@@ -502,7 +502,7 @@ function updateBusyUI() {
   const selectedBusy = !!selectedLeadId && busyLeadIds.has(selectedLeadId);
   // launchBtn/adoptBtn/addMemberSubmitBtn과 같은 "왜 비활성화됐는지" title 힌트 패턴을 여기도 적용한다.
   const busyTitle = '다른 작업이 진행 중입니다 — 끝난 뒤 다시 시도하세요';
-  chatSendBtn.disabled = selectedBusy;
+  chatSendBtn.disabled = selectedBusy || !!previousView;
   restartLeadBtn.disabled = selectedBusy;
   restartLeadBtn.title = selectedBusy ? busyTitle : restartLeadBtnOriginalTitle;
   endWorkBtn.disabled = selectedBusy;
@@ -3926,6 +3926,14 @@ function autoSwitchPending() {
 
 function updateChatTarget() {
   if (!chatTargetEl) return;
+  if (previousView) {
+    // 3초마다 다시 그리면 누르는 순간 버튼이 바뀔 수 있어, 한 번만 그린다.
+    if (chatTargetEl.className !== 'chat-target previous') {
+      chatTargetEl.className = 'chat-target previous';
+      chatTargetEl.innerHTML = '📖 이전 대화를 읽는 중이라 메시지를 보낼 수 없습니다. <button data-back-to-current>현재 대화로 돌아가기</button>';
+    }
+    return;
+  }
   if (!selectedLeadId) { chatTargetEl.className = 'chat-target'; chatTargetEl.textContent = '보낼 팀장을 위에서 선택하세요'; return; }
   const name = leadDisplayName(selectedLeadId);
   const recent = !!autoSwitch && autoSwitch.toId === selectedLeadId && Date.now() - autoSwitch.at < AUTO_SWITCH_GUARD_MS;
@@ -3936,14 +3944,15 @@ function updateChatTarget() {
     : `→ <strong>${escapeHtml(name)}</strong>에게 전송`;
 }
 
-async function selectLead(leadId) {
+async function selectLead(leadId, { previous = false } = {}) {
   autoSwitch = null; // 사용자가 직접 고른 선택
   selectedLeadId = leadId;
+  previousView = null; // 팀장 카드를 누르면 항상 현재 대화부터 보여준다
   formMode = 'none';
   hideModal(restartLeadPanelEl);
   hideModal(endWorkPanelEl);
   setChatHtml(''); // 새 팀장의 대화를 불러오는 동안 이전 팀장의 대화가 잠깐 보이는 걸 막는다
-  await renderChat();
+  if (previous) openPreviousChats(); else await renderChat();
   // "이 팀장 전용" 템플릿 드롭다운은 selectedLeadId 기준으로 걸러지므로, 팀장을 바꿀 때마다
   // 다시 그려야 한다 — 안 그러면 예전에 선택돼있던(혹은 없던) 팀장 기준으로 필터링된 채 굳어버린다.
   rebuildMemberTemplateSelect();
@@ -4369,13 +4378,147 @@ function setChatHtml(html) {
   return true;
 }
 
+// ---------------- 이전 대화 보기(읽기 전용) ----------------
+// null이면 현재 대화를 보는 중이다. 보는 동안에는 입력을 막고 3초 갱신이 화면을 건드리지 않는다(renderChat이 바로 돌아간다).
+let previousView = null; // { leadId, internalId, sessions, sessionId, entries, start, message, loadSeq, loadingOlder }
+const chatViewSwitchEl = document.getElementById('chat-view-switch');
+const chatViewCurrentBtn = document.getElementById('chat-view-current-btn');
+const chatViewPreviousBtn = document.getElementById('chat-view-previous-btn');
+const chatViewSessionSelect = document.getElementById('chat-view-session');
+
+function syncChatViewUi() {
+  const row = lastRows.find(r => r.isLead && r.id === selectedLeadId);
+  if (previousView && !keepsPreviousView(previousView, selectedLeadId, row)) {
+    previousView = null;
+    setChatHtml(''); // 다른 팀장으로 바뀌었다 — 앞 팀장의 이전 대화가 남아 보이면 안 된다
+  }
+  const viewing = !!previousView;
+  const count = (row && row.previousSessionCount) || 0;
+  chatViewSwitchEl.hidden = !viewing && count === 0;
+  chatViewPreviousBtn.textContent = count ? `이전 대화 ${count}개` : '이전 대화';
+  chatViewCurrentBtn.setAttribute('aria-pressed', String(!viewing));
+  chatViewPreviousBtn.setAttribute('aria-pressed', String(viewing));
+  chatViewSessionSelect.hidden = !viewing || !previousView.sessions.length;
+  chatInputEl.disabled = viewing;
+  chatAttachBtn.disabled = viewing;
+  updateBusyUI();
+}
+
+async function openPreviousChats() {
+  const row = lastRows.find(r => r.isLead && r.id === selectedLeadId);
+  if (!row || !row.internalId) { await renderChat(); return; }
+  const view = { leadId: selectedLeadId, internalId: row.internalId, sessions: [], sessionId: null, entries: [], start: 0, message: '이전 대화 목록을 불러오는 중...', loadSeq: 0, loadingOlder: false };
+  previousView = view;
+  await renderChat(); // 진행 중이던 현재 대화 요청을 무효로 만들고 입력을 막는다
+  renderPreviousChat();
+  try {
+    view.sessions = await window.api.getPreviousSessions(view.internalId);
+  } catch (err) {
+    view.message = `이전 대화 목록을 불러오지 못했습니다: ${errMsg(err)}`;
+  }
+  if (previousView !== view) return;
+  if (!view.sessions.length) {
+    if (view.message.startsWith('이전 대화 목록을 불러오는 중')) view.message = '볼 수 있는 이전 대화가 없습니다(claude가 오래된 대화 파일을 정리했을 수 있습니다).';
+    renderPreviousChat();
+    return;
+  }
+  chatViewSessionSelect.innerHTML = view.sessions.map(s => `<option value="${escapeHtml(s.sessionId)}">${escapeHtml(previousSessionLabel(s))}</option>`).join('');
+  syncChatViewUi();
+  await loadPreviousSession(view, view.sessions[0].sessionId);
+}
+
+async function loadPreviousSession(view, sessionId) {
+  const seq = ++view.loadSeq;
+  Object.assign(view, { sessionId, entries: [], start: 0, loadingOlder: false, message: '이전 대화를 불러오는 중...' });
+  chatViewSessionSelect.value = sessionId;
+  renderPreviousChat();
+  try {
+    const page = await window.api.getPreviousTranscript(view.internalId, sessionId, null);
+    if (previousView !== view || seq !== view.loadSeq) return;
+    view.entries = page.entries;
+    view.start = page.start;
+    view.message = page.entries.length ? '' : '이 대화에는 표시할 내용이 없습니다.';
+  } catch (err) {
+    if (previousView !== view || seq !== view.loadSeq) return;
+    view.message = `이전 대화를 불러오지 못했습니다: ${errMsg(err)}`;
+  }
+  renderPreviousChat();
+  scrollChatToBottom();
+}
+
+async function loadOlderPreviousTurns() {
+  const view = previousView;
+  if (!view || view.loadingOlder || view.start === 0) return;
+  view.loadingOlder = true;
+  const seq = view.loadSeq;
+  try {
+    const page = await window.api.getPreviousTranscript(view.internalId, view.sessionId, view.start);
+    if (previousView !== view || seq !== view.loadSeq) return;
+    const merged = prependOlderPage(view, page);
+    if (merged) Object.assign(view, merged);
+    view.message = '';
+  } catch (err) {
+    if (previousView !== view || seq !== view.loadSeq) return;
+    view.message = `더 불러오지 못했습니다: ${errMsg(err)}`;
+  } finally {
+    if (seq === view.loadSeq) view.loadingOlder = false;
+  }
+  // 앞에 붙은 만큼 아래로 밀어, 읽던 자리가 그대로 보이게 한다.
+  const fromBottom = chatTranscriptEl.scrollHeight - chatTranscriptEl.scrollTop;
+  renderPreviousChat();
+  chatTranscriptEl.scrollTop = chatTranscriptEl.scrollHeight - fromBottom;
+}
+
+function renderPreviousChat() {
+  const view = previousView;
+  if (!view) return;
+  const older = view.start > 0 ? `<div class="chat-load-older"><button data-load-older>이전 내용 더 보기 (${escapeHtml(String(view.start))}개 남음)</button></div>` : '';
+  const message = view.message ? `<p class="empty-hint">${escapeHtml(view.message)}</p>` : '';
+  const redrawn = setChatHtml(older + message + view.entries.map(chatTurnHtml).join(''));
+  if (redrawn && chatFindState.query) refreshChatFindMarks();
+}
+
+async function closePreviousChats() {
+  if (!previousView) return;
+  previousView = null;
+  setChatHtml('');
+  await renderChat();
+  scrollChatToBottom();
+}
+
+chatViewCurrentBtn.addEventListener('click', closePreviousChats);
+chatViewPreviousBtn.addEventListener('click', () => { if (!previousView) openPreviousChats(); });
+chatViewSessionSelect.addEventListener('change', () => { if (previousView) loadPreviousSession(previousView, chatViewSessionSelect.value); });
+chatTargetEl.addEventListener('click', e => { if (e.target.closest('[data-back-to-current]')) closePreviousChats(); });
+
+function chatTurnHtml(t) {
+  return `
+      <div class="chat-turn">
+        <div class="chat-time">${escapeHtml(t.time)}</div>
+        ${renderPromptLineHtml(t.prompt)}
+        <div class="chat-answer">${chatAnswerHtml(t.answer)}</div>
+      </div>
+    `;
+}
+
+let chatRenderedLeadId = null; // 대화창에 지금 그려져 있는 현재 대화의 팀장
+
 async function renderChat() {
+  syncChatViewUi();
   syncChatDraft();
   updateChatTarget();
-  if (isInteractingWithChatTranscript || hasActiveSelectionInChatTranscript()) return; // 드래그 중이거나 선택이 아직 남아있으면 건너뛴다(위 리스너/함수 참고)
+  if (previousView) {
+    renderChatSeq++; // 이미 떠난 현재 대화 요청이 돌아와 이전 대화를 덮지 않게 한다
+    chatRenderedLeadId = null;
+    renderLeadMemberChips();
+    return;
+  }
+  // 드래그 중이거나 선택이 아직 남아있으면 건너뛴다(아래 리스너/함수 참고). 단 화면이 다른 팀장의 대화면 건너뛰지 않는다 — 엉뚱한 대화가 남는다.
+  if (chatRenderedLeadId === selectedLeadId && (isInteractingWithChatTranscript || hasActiveSelectionInChatTranscript())) return;
   const mySeq = ++renderChatSeq;
   renderLeadMemberChips();
   const leadId = selectedLeadId;
+  const isStale = () => isStaleChatResult({ seq: mySeq, currentSeq: renderChatSeq, leadId, selectedLeadId, viewingPrevious: !!previousView });
   if (!leadId) {
     setChatHtml(''); // 선택이 풀렸는데 예전 대화가 그대로 남아있으면 안 된다
     return;
@@ -4384,13 +4527,13 @@ async function renderChat() {
   try {
     transcript = await window.api.getLeadTranscript(leadId);
   } catch (err) {
-    if (mySeq !== renderChatSeq) return; // 더 최신 renderChat() 호출이 이미 시작됐다 — 이 결과는 버린다
+    if (isStale()) return; // 더 최신 renderChat() 호출이 이미 시작됐거나 다른 대화를 보고 있다 — 이 결과는 버린다
     setChatHtml(`<p style="color:#f14c4c">대화 기록을 불러오지 못했습니다: ${escapeHtml(errMsg(err))}</p>`);
     return;
   }
 
   await syncQueuedMessagesWithTranscript(leadId, transcript);
-  if (mySeq !== renderChatSeq) return; // 위와 같은 이유로, 이 시점에도 더 최신 호출이 없을 때만 화면을 쓴다
+  if (isStale()) return; // 위와 같은 이유로, 이 시점에도 더 최신 호출이 없을 때만 화면을 쓴다
 
   const row = lastRows.find(r => r.isLead && r.id === leadId);
   const busyBanner = computeBusyBannerHtml(row);
@@ -4417,13 +4560,13 @@ async function renderChat() {
     try {
       questions = await window.api.getPendingChoice(leadId);
     } catch { /* 아래에서 questions가 null이면 그냥 안내를 안 보여준다 */ }
-    if (mySeq !== renderChatSeq) return; // 위와 같은 이유로 최신 호출만 화면을 쓴다
+    if (isStale()) return; // 위와 같은 이유로 최신 호출만 화면을 쓴다
     if (!(questions && questions.length)) {
       let unresolvable = null;
       let needs = null;
       try { unresolvable = await window.api.getChatUnresolvableDetail(leadId); } catch { /* 조회 실패 시 안내 없음 */ }
       if (!unresolvable) { try { needs = await window.api.getBlockedNeeds(leadId); } catch { /* 조회 실패 시 안내 없음 */ } }
-      if (mySeq !== renderChatSeq) return;
+      if (isStale()) return;
       if (unresolvable) {
         pendingChoiceHtml = `
         <div class="pending-choice pending-choice-unresolvable">
@@ -4471,15 +4614,10 @@ async function renderChat() {
   if (!transcript || transcript.length === 0) {
     html = '<p style="color:#777">아직 대화 기록이 없습니다 (첫 응답을 기다리는 중일 수 있습니다).</p>' + queuedTurnHtml + busyBanner + pendingChoiceHtml;
   } else {
-    html = transcript.map(t => `
-      <div class="chat-turn">
-        <div class="chat-time">${escapeHtml(t.time)}</div>
-        ${renderPromptLineHtml(t.prompt)}
-        <div class="chat-answer">${chatAnswerHtml(t.answer)}</div>
-      </div>
-    `).join('') + queuedTurnHtml + busyBanner + pendingChoiceHtml;
+    html = transcript.map(chatTurnHtml).join('') + queuedTurnHtml + busyBanner + pendingChoiceHtml;
   }
   const redrawn = setChatHtml(html);
+  chatRenderedLeadId = leadId;
   if (redrawn && wasNearBottom) scrollChatToBottom();
   // innerHTML을 방금 통째로 다시 그려서 이전 하이라이트(<mark>)가 다 사라졌다 — 찾기가 활성 상태면
   // 같은 검색어로 다시 표시해준다(스크롤은 옮기지 않음, refreshChatFindMarks 주석 참고).
@@ -4650,6 +4788,7 @@ chatFindCloseBtn.addEventListener('click', closeChatFindBar);
 chatTranscriptEl.addEventListener('click', async e => {
   const mdLink = e.target.closest('a[data-url]'); // 답변 안의 링크(보고서·PR 주소 등)는 기본 브라우저로 연다
   if (mdLink) { e.preventDefault(); try { await window.api.openExternalUrl(mdLink.dataset.url); } catch (err) { console.error('링크 열기 실패:', err); } return; }
+  if (e.target.closest('[data-load-older]')) { await loadOlderPreviousTurns(); return; }
   const deleteStuckBtn = e.target.closest('[data-delete-stuck]');
   if (deleteStuckBtn) {
     unstickInFlightTurn(deleteStuckBtn.dataset.deleteLead, deleteStuckBtn.dataset.deleteStuck);
@@ -4867,12 +5006,12 @@ chatAttachmentsEl.addEventListener('click', e => {
 // 창에 파일을 끌어다 놓으면 지금 보고 있는 팀장 대화에 첨부한다(채팅 패널이 보일 때만).
 if (window.api.onFilesDropped) {
   window.api.onFilesDropped(paths => {
-    if (!leadChatPanelEl.hidden) addAttachments(paths);
+    if (!leadChatPanelEl.hidden && !previousView) addAttachments(paths);
   });
 }
 if (window.api.onFilesDragState) {
   window.api.onFilesDragState(active => {
-    const on = active && !leadChatPanelEl.hidden;
+    const on = active && !leadChatPanelEl.hidden && !previousView;
     document.querySelector('.chat-input-row').classList.toggle('drop-active', on);
     document.querySelector('.chat-attach-row').classList.toggle('drop-active', on);
   });
@@ -4880,7 +5019,7 @@ if (window.api.onFilesDragState) {
 
 async function sendChatMessage() {
   const paths = (selectedLeadId && attachmentsByLead.get(selectedLeadId)) || [];
-  if (!selectedLeadId || busyLeadIds.has(selectedLeadId) || (!chatInputEl.value.trim() && !paths.length)) return;
+  if (!selectedLeadId || previousView || busyLeadIds.has(selectedLeadId) || (!chatInputEl.value.trim() && !paths.length)) return;
   // 선택이 자동으로 바뀐 직후의 첫 전송은 보내지 않고 대상 변경을 알린다 — 맞으면 한 번 더 누르면 전송된다.
   if (autoSwitchPending()) {
     autoSwitch.acknowledged = true;
@@ -5053,6 +5192,7 @@ restartConfirmBtn.addEventListener('click', async () => {
     const result = await window.api.restartLead(leadId, restartInstructionEl.value.trim());
     if (result && result.id) {
       selectedLeadId = result.id;
+      previousView = null; // 새로 시작한 대화를 보여준다
       hideModal(restartLeadPanelEl);
       restartStatusEl.textContent = '';
       await renderChat();
@@ -5413,6 +5553,7 @@ function renderHistoryCard(row) {
       <div class="history-meta">${escapeHtml(row.cwd)} · ${relativeAge(row.startedAt)} 시작</div>
       ${row.startupWarning ? `<div class="history-startup-warning">⚠️ ${escapeHtml(row.startupWarning)}</div>` : ''}
       ${row.preview ? `<div class="history-preview">${formatPreview(row.preview, 80, 160)}</div>` : ''}
+      ${row.previousSessionCount ? `<button class="history-previous-btn" data-previous-history="${escapeHtml(row.id)}" title="맥락을 초기화하기 전의 대화를 읽기 전용으로 봅니다(이어하기가 아닙니다)">이전 대화 ${escapeHtml(String(row.previousSessionCount))}개</button>` : ''}
       <div class="history-hint">눌러서 이어하기 — 작업 탭으로 이동해 대화창에서 메시지를 보내면 다시 깨어나고, "새 작업 시작"을 누르면 이전 대화 없이 완전히 새로운 작업으로 다시 띄울 수도 있습니다</div>
     </div>
   `;
@@ -5433,6 +5574,15 @@ function renderHistory() {
     el.addEventListener('click', () => {
       document.querySelector('.tab-btn[data-tab="work"]').click();
       selectLead(el.dataset.historyLead);
+    });
+  });
+
+  // "이전 대화" 버튼도 카드 클릭(이어하기)과 겹치지 않게 전파를 막는다.
+  historyListEl.querySelectorAll('[data-previous-history]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      document.querySelector('.tab-btn[data-tab="work"]').click();
+      selectLead(btn.dataset.previousHistory, { previous: true });
     });
   });
 
@@ -5569,7 +5719,7 @@ function renderBoard(rows) {
         try {
           await window.api.updateLeadLabel(input.dataset.leadLabel, input.value);
         } catch (err) {
-          console.error('이름표 저장 실패:', err);
+          alert(`이름표를 저장하지 못했습니다: ${errMsg(err)}`);
         }
       });
     });
@@ -5919,6 +6069,21 @@ addMemberSubmitBtn.addEventListener('click', async () => {
 
 // 위쪽 알림: 승인/종료 요청을 기다리는 팀장을 팀장별로 한 줄씩 보여 준다(어느 탭에 있어도 보인다). 누르면 그 팀장으로 들어간다.
 // 요청 카드 자체는 그 팀장을 선택했을 때만 아래 "팀원 모니터링 및 관리"에 뜬다.
+// 처리 결과 알림은 목록이 3초마다 다시 그려져도 남아 있어야 하므로 따로 기억한다.
+const requestErrors = new Map();   // 요청 id → 결정되지 않은 이유(그 요청 카드 안에 보인다)
+const undeliveredNotices = new Map(); // 요청 id → 결정은 됐지만 전달 못 했다는 안내(카드가 사라지므로 위쪽 알림에 보인다)
+
+function undeliveredNoticesHtml() {
+  return [...undeliveredNotices].map(([id, text]) => `<div class="stall-alert-card request-alert-card"><button class="stall-alert-close" data-dismiss-undelivered="${escapeHtml(id)}" title="닫기">✕</button><div class="stall-alert-title">⚠ ${escapeHtml(text)}</div></div>`).join('');
+}
+
+requestAlertsListEl.addEventListener('click', e => {
+  const btn = e.target.closest('[data-dismiss-undelivered]');
+  if (!btn) return;
+  undeliveredNotices.delete(btn.dataset.dismissUndelivered);
+  renderRequestAlerts();
+});
+
 function renderRequestAlerts() {
   const byLead = new Map();
   for (const req of lastRequests) {
@@ -5926,8 +6091,7 @@ function renderRequestAlerts() {
     if (req.type === 'stop-member') e.stop++; else e.approve++;
     byLead.set(req.teamLeadId, e);
   }
-  if (byLead.size === 0) { requestAlertsListEl.innerHTML = ''; return; }
-  requestAlertsListEl.innerHTML = [...byLead.entries()].map(([leadId, c]) => {
+  requestAlertsListEl.innerHTML = undeliveredNoticesHtml() + [...byLead.entries()].map(([leadId, c]) => {
     const known = lastRows.some(r => r.isLead && r.id === leadId);
     const parts = [];
     if (c.approve) parts.push(`팀원 승인 ${c.approve}건`);
@@ -5952,6 +6116,7 @@ function renderRequestAlerts() {
 
 function renderRequests(allRequests) {
   lastRequests = allRequests || [];
+  for (const id of requestErrors.keys()) if (!lastRequests.some(r => r.id === id)) requestErrors.delete(id);
   renderRequestAlerts();
   // 선택한 팀장의 요청만 카드로 그린다. 단 어느 팀장 것인지 알 수 없는 요청(팀장이 목록에서 사라짐)은 처리할 길이 없어지지 않게 항상 보여 준다.
   const requests = lastRequests.filter(req => req.teamLeadId === selectedLeadId || !lastRows.some(r => r.isLead && r.id === req.teamLeadId));
@@ -5981,6 +6146,7 @@ function renderRequests(allRequests) {
         <button class="approve-btn" data-approve="${escapeHtml(req.id)}" data-team-lead="${escapeHtml(req.teamLeadId)}">승인</button>
         <button class="deny-btn" data-deny="${escapeHtml(req.id)}" data-team-lead="${escapeHtml(req.teamLeadId)}">거부</button>
       </div>
+      ${requestErrors.has(req.id) ? `<div class="chat-send-error">${escapeHtml(requestErrors.get(req.id))}</div>` : ''}
     </div>
   `;
   }).join('');
@@ -5992,24 +6158,19 @@ function renderRequests(allRequests) {
     const reqId = btn.dataset.approve || btn.dataset.deny;
     // 이 요청 카드만 잠근다(연타 방지). 같은 팀장의 다른 요청 카드는 계속 누를 수 있다(updateBusyUI 설명 참고).
     card.querySelectorAll('button').forEach(b => { b.disabled = true; });
-    if (reqId) decidingRequestIds.add(reqId);
+    if (reqId) { decidingRequestIds.add(reqId); requestErrors.delete(reqId); }
     if (leadId) { decisionLeadCount.set(leadId, (decisionLeadCount.get(leadId) || 0) + 1); busyLeadIds.add(leadId); }
     updateBusyUI();
     try {
       const result = await apiCall();
-      // approve-request/deny-request는 이제 { decided, delivered }를 돌려준다 — decided는 결정
-      // 자체가 기록됐는지, delivered는 그 결정을 팀장에게 실제로 전달했는지다. delivered가
-      // false면 결정은 기록됐지만 팀장은 아직 모른다는 뜻이라 조용히 넘어가지 않고 알려준다.
-      if (result && result.decided && !result.delivered) {
-        card.insertAdjacentHTML('beforeend', '<div style="color:#f14c4c">결정은 기록됐지만 팀장에게 전달하지 못했습니다(세션 정지 실패 등) — 팀장이 이 결정을 모르고 있을 수 있습니다.</div>');
-      } else if (result && !result.decided) {
-        card.insertAdjacentHTML('beforeend', '<div style="color:#f14c4c">요청을 찾지 못해 처리하지 못했습니다.</div>');
-      } else if (result && result.needsTrust) {
-        // 앱 승인과 Claude 작업폴더 신뢰 확인은 별개다 — 아래 경고 배너의 "터미널에서 승인하기"로 한 번 열어 확인해야 팀원이 뜬다.
-        alert('승인했습니다. 다만 이 폴더는 Claude 신뢰 확인(최초 1회)이 필요합니다 — 화면의 "최초 실행 승인이 안 된 디렉토리"에서 "터미널에서 승인하기"를 눌러 주세요. 팀장에게도 이 사실을 알렸습니다.');
-      }
+      // decided=false면 아무것도 바뀌지 않아 카드가 남고(다시 누를 수 있다), decided인데 delivered가 아니면 팀장만 아직 모르는 상태다.
+      const notice = describeDecision(result, btn.dataset.deny ? 'deny' : 'approve');
+      if (notice && notice.kind === 'undecided') requestErrors.set(reqId, notice.text);
+      else if (notice && notice.kind === 'undelivered') undeliveredNotices.set(reqId, notice.text);
+      // 앱 승인과 Claude 작업폴더 신뢰 확인은 별개다 — 아래 경고 배너의 "터미널에서 승인하기"로 한 번 열어 확인해야 팀원이 뜬다.
+      else if (notice) alert(notice.text);
     } catch (err) {
-      card.insertAdjacentHTML('beforeend', `<div style="color:#f14c4c">처리 중 오류가 발생했습니다: ${escapeHtml(errMsg(err))}</div>`);
+      requestErrors.set(reqId, `처리 중 오류가 발생했습니다: ${errMsg(err)}`);
     } finally {
       if (reqId) decidingRequestIds.delete(reqId);
       if (leadId) {

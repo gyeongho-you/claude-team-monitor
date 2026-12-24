@@ -28,7 +28,7 @@ use crate::claude_readiness::{check_directory_claude_ready, claude_not_ready_mes
 use crate::concurrency::queue_lead_operation;
 use crate::logging::log_critical;
 use crate::long_prompt_guard::resolve_long_prompt;
-use crate::session_registry::{load_leads, with_leads_lock, LeadRecord};
+use crate::session_registry::{load_leads, update_leads_required, with_leads_lock, LeadRecord};
 use crate::timing::{
     MAX_RESUME_ATTEMPTS, RESUME_RETRY_GAP_MS, RESUME_SETTLE_CHECK_MS, RUN_CLAUDE_TIMEOUT_MS, STOP_SESSION_TIMEOUT_MS,
 };
@@ -561,12 +561,18 @@ async fn background_resume_healing_job(internal_id: String, current: LeadRecord,
         );
         (updated, updated)
     })
-    .await;
+    .await
+    .unwrap_or_else(|e| {
+        // 세션 자체는 살아 있고 sessionId도 그대로라, 다음 폴링의 reconcile_lead_ids가 sessionId로 다시 찾아 바로잡는다.
+        log_critical(&format!("[resumeLead] 팀장 {internal_id} 복구 결과({healed_id})를 저장하지 못했습니다: {e}"));
+        false
+    });
     // leads.json에 실제로 새 id가 반영됐을 때만 캐시도 옮긴다 — still_current가 false였던
     // 경우(이미 다른 작업이 이 레코드를 대체함)까지 옮기면 실제로 안 바뀐 id로 캐시를 잘못 옮기게
     // 된다.
     if updated {
         migrate_last_known_live_lead_row(&expected_id, &healed_id);
+        crate::member_requests::migrate_pending_requests_lead_id(&expected_id, &healed_id);
     }
 }
 
@@ -657,7 +663,7 @@ fn is_ghost_agent(agent: &crate::agents_json::AgentEntry) -> bool {
 }
 
 /// 목록에서 사라졌거나 유령 항목이면 true. 목록 조회 자체가 실패하면(확인 불가) fail-closed로 false.
-async fn has_no_live_process(id: &str) -> bool {
+pub(crate) async fn has_no_live_process(id: &str) -> bool {
     match fetch_agents_typed_strict().await {
         Ok(agents) => agents.iter().find(|a| a.id.as_deref() == Some(id)).map_or(true, is_ghost_agent),
         Err(_) => false,
@@ -722,15 +728,23 @@ pub async fn resume_lead(internal_id: String, message: String) -> Option<String>
     // 둘 다 load_leads()로 최신 배열을 각자 읽어와 자기 레코드만 고친 뒤 저장한다 — 그 사이 다른
     // 쪽의 저장이 통째로 덮어써질 수 있다(실측 재현, 5회 중 4회). with_leads_lock으로 이
     // read-modify-write 전체를 원자적으로 만든다.
-    let updated = with_leads_lock(|leads| {
-        let updated = apply_resume_session_update(leads, &internal_id, &current.id, &current.session_id, &new_id, new_session_id.as_deref());
-        (updated, updated)
+    let updated = match update_leads_required(|leads| {
+        apply_resume_session_update(leads, &internal_id, &current.id, &current.session_id, &new_id, new_session_id.as_deref()).then_some(())
     })
-    .await;
+    .await
+    {
+        Ok(()) => true,
+        Err(e) => {
+            // 메시지는 이미 세션에 들어갔으므로 실패로 돌려주지 않는다(호출부가 같은 메시지를 다시 보낸다). 기록은 다음 폴링이 sessionId로 바로잡는다.
+            log_critical(&format!("[resumeLead] 팀장 {internal_id}({new_id})는 재개됐지만 기록을 저장하지 못했습니다: {e}"));
+            false
+        }
+    };
     // resume.rs 위쪽 background_resume_healing_job의 동일 이유 주석 참고 — leads.json에 실제로
     // 반영됐을 때만 last_known_live_lead_row 캐시도 새 id로 옮긴다.
     if updated {
         migrate_last_known_live_lead_row(&current.id, &new_id);
+        crate::member_requests::migrate_pending_requests_lead_id(&current.id, &new_id);
         // sessionId가 실제로 새 값으로 바뀌었으면(apply_resume_session_update가 받아들인 경우만 — 짧은 id가 같은데 sessionId만 다른 조합은 거부된다)
         // 예전 세션의 대화 기록을 자동 수집이 계속 볼 수 있게 이전 id를 기억해 둔다.
         if let Some(sid) = new_session_id.as_deref() {

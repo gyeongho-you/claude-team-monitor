@@ -90,11 +90,6 @@
       "file": "stall_watchdog.rs",
       "code": "PATTERN.get_or_init(|| Regex::new(r\"(?s)```(?:json)?\\s*(.*?)```\").expect(\"고정 패턴\"))",
       "why": "고정 정규식 — 소스에 박힌 값이라 컴파일 타임에 정해지고, 이 정규식을 쓰는 시험들이 실제로 매칭해 유효성을 확인한다"
-    },
-    {
-      "file": "transcript.rs",
-      "code": "let parts = text_blocks(content_val.unwrap());",
-      "why": "바로 위에서 content_val이 Some인 배열 분기에 들어온 경우만 도달"
     }
   ]
 }

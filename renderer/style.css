@@ -217,6 +217,12 @@ section h2, .section-header h2 { font-size: 12px; text-transform: uppercase; col
   margin: 0 auto;
 }
 .chat-header { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 6px; }
+.chat-view-switch { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.chat-view-switch[hidden] { display: none; }
+.chat-view-switch button { background: var(--border-2); color: var(--text); }
+.chat-view-switch button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.chat-view-switch select { flex: 1; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border-2); border-radius: 6px; padding: 4px 6px; }
+.chat-load-older { text-align: center; margin-bottom: 10px; }
 #auto-stall-nudge-label {
   display: flex;
   align-items: center;
@@ -872,6 +878,7 @@ button:disabled { background: var(--disabled); color: var(--text-dim); cursor: n
    같은 danger 톤을 쓴다(예전엔 var(--border-2)/text-faint라 --disabled(#3a3a3a)와 거의
    구분이 안 가서 버튼 자체가 비활성화된 것처럼 보였다 — 실사용 지적, 2026-09-22). */
 .history-delete-btn { margin-left: auto; background: var(--danger-strong); font-size: 11px; padding: 2px 8px; }
+.history-previous-btn { margin-top: 6px; background: var(--border-2); color: var(--text); font-size: 11px; padding: 2px 8px; }
 .history-meta { color: var(--text-faint); font-size: 11px; word-break: break-all; margin-top: 2px; }
 .history-preview {
   margin-top: 6px;

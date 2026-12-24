@@ -259,6 +259,14 @@
     return invoke('get_lead_transcript_command', { leadId });
   }
 
+  async function getPreviousSessions(internalId) {
+    return invoke('get_previous_sessions_command', { internalId });
+  }
+
+  async function getPreviousTranscript(internalId, sessionId, before) {
+    return invoke('get_previous_transcript_command', { internalId, sessionId, before });
+  }
+
   async function getPendingChoice(shortId) {
     return invoke('get_pending_choice_command', { shortId });
   }
@@ -362,6 +370,8 @@
     openInTerminal,
     openTerminalForApproval,
     getLeadTranscript,
+    getPreviousSessions,
+    getPreviousTranscript,
     getPendingChoice,
     getChatUnresolvableDetail,
     getBlockedNeeds,

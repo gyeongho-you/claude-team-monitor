@@ -5,6 +5,7 @@
 
 use crate::live_rows::{encode_project_dir_name, read_journal_entries, resolve_project_name};
 use crate::paths::projects_dir;
+use crate::session_lines::{find_line_backwards, next_line_start, LineCursor, ReadOutcome, ReaderCache};
 use crate::session_registry::load_leads;
 use chrono::Local;
 use serde::Serialize;
@@ -46,27 +47,60 @@ pub(crate) fn session_last_modified_ms(cwd: &str, session_id: &str) -> Option<i6
     modified.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64)
 }
 
+/// 세션 파일 위치를 찾은(또는 못 찾은) 결과 — 화면 갱신마다 projects 폴더 전체를 훑지 않게 기억한다.
+type LocateKey = (PathBuf, String, String);
+enum Located {
+    Found(PathBuf),
+    /// 못 찾은 시각. 세션 파일은 뒤늦게 생기므로 잠깐만 믿는다.
+    Missing(std::time::Instant),
+}
+const LOCATE_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const LOCATE_CACHE_MAX: usize = 2000;
+
+/// 세션 원본 파일 경로. 순서: ① 등록된 폴더 ② 그 폴더의 worktree ③ 다른 모든 프로젝트 폴더(세션이 도중에 다른 폴더로 옮겨 간 경우 — sessionId는 고유하므로 이름이 같으면 같은 세션이다).
+/// 어디에도 없으면 ①의 경로를 돌려준다. sessionId가 파일 이름으로 쓸 수 없는 값이면(경로 조작 시도 포함) 존재할 수 없는 경로를 돌려준다.
 fn session_file_path_in(projects_dir: &Path, cwd: &str, session_id: &str) -> PathBuf {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<LocateKey, Located>>> = OnceLock::new();
+
     let prefix = encode_project_dir_name(cwd);
+    if !crate::paths::is_safe_id(session_id) {
+        return projects_dir.join(&prefix).join("invalid session id.jsonl");
+    }
     let filename = format!("{session_id}.jsonl");
     let expected = projects_dir.join(&prefix).join(&filename);
     if expected.exists() {
         return expected;
     }
-    let worktree_prefix = format!("{prefix}--claude-worktrees-");
-    if let Ok(entries) = std::fs::read_dir(projects_dir) {
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else { continue };
-            if !name.starts_with(&worktree_prefix) {
-                continue;
-            }
-            let candidate = entry.path().join(&filename);
-            if candidate.exists() {
-                return candidate;
-            }
-        }
+    let key = (projects_dir.to_path_buf(), prefix.clone(), session_id.to_string());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    match cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        Some(Located::Found(p)) if p.exists() => return p.clone(),
+        Some(Located::Missing(at)) if at.elapsed() < LOCATE_MISS_TTL => return expected,
+        _ => {}
     }
-    expected
+    let found = search_session_file(projects_dir, &format!("{prefix}--claude-worktrees-"), &filename);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= LOCATE_CACHE_MAX {
+        guard.clear();
+    }
+    guard.insert(key, found.clone().map_or_else(|| Located::Missing(std::time::Instant::now()), Located::Found));
+    found.unwrap_or(expected)
+}
+
+/// 이 팀장의 worktree 폴더에 있는 것을 먼저, 없으면 다른 폴더에 있는 것 중 가장 최근에 바뀐 것을 고른다.
+fn search_session_file(projects_dir: &Path, worktree_prefix: &str, filename: &str) -> Option<PathBuf> {
+    let mut elsewhere: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(projects_dir).ok()?.flatten() {
+        let candidate = entry.path().join(filename);
+        let Ok(meta) = std::fs::metadata(&candidate) else { continue };
+        if entry.file_name().to_string_lossy().starts_with(worktree_prefix) {
+            return Some(candidate);
+        }
+        elsewhere.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), candidate));
+    }
+    elsewhere.into_iter().max_by_key(|(at, _)| *at).map(|(_, p)| p)
 }
 
 fn text_blocks(content: &serde_json::Value) -> Vec<String> {
@@ -84,27 +118,58 @@ fn text_blocks(content: &serde_json::Value) -> Vec<String> {
 // 섞인 배열일 수 있다. tool_result만 있는 user 메시지는 도구 실행 결과일 뿐 사람이 보낸 프롬프트가
 // 아니므로 건너뛴다 — 그 외(문자열이거나 text 블록이 있는 경우)는 새 턴의 시작으로 보고, 그 다음에
 // 오는 assistant 메시지들의 text 블록을 모아 답변으로 짝짓는다.
-// 원본 세션 파일은 수~수십 MB까지 커질 수 있어서(실측 21MB) 3초 폴링마다 통째로 다시 파싱하면
-// 부담이 크다 — mtime이 그대로면 파싱 결과를 재사용한다(main.ts getCachedRawSessionTranscript와 동일).
-fn read_raw_session_flagged_cached(file: &Path) -> Vec<(TranscriptEntry, bool)> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::SystemTime;
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, Vec<(TranscriptEntry, bool)>)>>> = OnceLock::new();
-    let Ok(mtime) = std::fs::metadata(file).and_then(|m| m.modified()) else { return Vec::new() };
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((cached_mtime, entries)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(file) {
-        if *cached_mtime == mtime {
-            return entries.clone();
-        }
-    }
-    let entries = parse_raw_session_file(file);
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(file.to_path_buf(), (mtime, entries.clone()));
-    entries
+// 원본 세션 파일은 수백 MB까지 커지므로 파일마다 읽던 상태를 기억해 두고 추가된 줄만 이어서 해석한다(session_lines.rs).
+
+/// 한 파일을 이어 읽으며 턴을 모으는 상태.
+#[derive(Default)]
+struct TurnReader {
+    cursor: Option<LineCursor>,
+    turns: TurnCollector,
 }
 
-fn read_raw_session_transcript_cached(file: &Path) -> Vec<TranscriptEntry> {
-    read_raw_session_flagged_cached(file).into_iter().map(|(e, _)| e).collect()
+impl TurnReader {
+    fn starting_at(offset: u64, keep_last: Option<usize>) -> Self {
+        Self { cursor: Some(LineCursor::starting_at(offset)), turns: TurnCollector { keep_last, ..Default::default() } }
+    }
+
+    /// 추가된 줄을 반영한다. 파일이 바뀌어 처음부터 다시 읽어야 하면 false.
+    fn advance(&mut self, file: &Path) -> std::io::Result<bool> {
+        let Self { cursor, turns } = self;
+        let cursor = cursor.get_or_insert_with(|| LineCursor::starting_at(0));
+        Ok(cursor.read_new(file, &mut |line| turns.feed(line))? != ReadOutcome::Replaced)
+    }
+
+    fn snapshot(&self) -> Vec<(TranscriptEntry, bool)> {
+        let partial = self.cursor.as_ref().map(LineCursor::partial).unwrap_or("");
+        // 줄바꿈 없이 끝난 마지막 줄이 이미 온전한 기록이면 이번 화면에만 반영한다(쓰는 중이면 JSON으로 해석되지 않아 무시된다).
+        if !partial.trim().is_empty() && serde_json::from_str::<serde_json::Value>(partial).is_ok() {
+            let mut turns = self.turns.clone();
+            turns.feed(partial);
+            return turns.finished();
+        }
+        self.turns.finished()
+    }
+}
+
+/// 세션 전체를 읽는다. 처음 한 번만 전체를 해석하고 그 뒤로는 추가분만 해석한다.
+fn read_all_turns(file: &Path) -> Vec<TranscriptEntry> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<ReaderCache<TurnReader>> = OnceLock::new();
+    let reader = CACHE.get_or_init(|| ReaderCache::new(8)).get(file);
+    let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = match reader.advance(file) {
+        Ok(true) => true,
+        Ok(false) => {
+            *reader = TurnReader::default();
+            reader.advance(file).unwrap_or(false)
+        }
+        Err(_) => false,
+    };
+    if !ok {
+        *reader = TurnReader::default(); // 도중에 실패한 상태를 이어 쓰면 줄이 빠지거나 겹친다
+        return Vec::new();
+    }
+    reader.snapshot().into_iter().map(|(e, _)| e).collect()
 }
 
 // 팀장이 일하는 도중에 데몬 reply(또는 팀원의 SendMessage)로 들어온 메시지는 일반 user 기록이 아니라
@@ -123,77 +188,73 @@ fn queued_command_prompt(rec: &serde_json::Value) -> Option<String> {
     Some(prompt.to_string())
 }
 
-/// 원본 세션 파일 파싱 — 각 항목에 "끼어든 메시지에서 온 것인가"를 함께 돌려준다.
-fn parse_raw_session_file(file: &Path) -> Vec<(TranscriptEntry, bool)> {
-    let Ok(content) = std::fs::read_to_string(file) else { return Vec::new() };
-    parse_raw_session_text(&content)
+/// 줄을 하나씩 받아 턴으로 묶는다. 각 턴에 "끼어든 메시지에서 온 것인가"를 함께 기억한다.
+#[derive(Clone, Default)]
+struct TurnCollector {
+    done: Vec<(TranscriptEntry, bool)>,
+    current: Option<(String, String, bool)>, // (time, prompt, injected)
+    answer: Vec<String>,
+    /// 있으면 끝난 턴을 이만큼만 남긴다.
+    keep_last: Option<usize>,
 }
 
-fn parse_raw_session_text(content: &str) -> Vec<(TranscriptEntry, bool)> {
-    let mut entries: Vec<(TranscriptEntry, bool)> = Vec::new();
-    let mut current_prompt: Option<(String, String, bool)> = None; // (time, prompt, injected)
-    let mut current_answer_parts: Vec<String> = Vec::new();
+impl TurnCollector {
+    fn current_turn(&self) -> Option<(TranscriptEntry, bool)> {
+        let (time, prompt, injected) = self.current.as_ref()?;
+        Some((TranscriptEntry { time: time.clone(), prompt: prompt.clone(), answer: self.answer.join("\n").trim().to_string() }, *injected))
+    }
 
-    for line in content.split('\n') {
+    fn start_turn(&mut self, rec: &serde_json::Value, prompt: String, injected: bool) {
+        self.done.extend(self.current_turn());
+        if let Some(keep) = self.keep_last {
+            let extra = self.done.len().saturating_sub(keep);
+            self.done.drain(..extra);
+        }
+        self.answer.clear();
+        let time = format_raw_session_timestamp(rec.get("timestamp").and_then(|t| t.as_str()));
+        self.current = Some((time, prompt, injected));
+    }
+
+    fn feed(&mut self, line: &str) {
         if line.trim().is_empty() {
-            continue;
+            return;
         }
-        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        let rec_type = rec.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        match rec.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "user" => {
+                if let Some(text) = user_prompt(&rec) {
+                    self.start_turn(&rec, text, false);
+                }
+            }
+            "attachment" => {
+                if let Some(text) = queued_command_prompt(&rec) {
+                    self.start_turn(&rec, text, true);
+                }
+            }
+            "assistant" if self.current.is_some() => {
+                if let Some(content) = rec.get("message").and_then(|m| m.get("content")) {
+                    self.answer.extend(text_blocks(content));
+                }
+            }
+            _ => {}
+        }
+    }
 
-        if rec_type == "user" {
-            let Some(message) = rec.get("message") else { continue };
-            let content_val = message.get("content");
-            let mut prompt_text: Option<String> = None;
-            if let Some(s) = content_val.and_then(|c| c.as_str()) {
-                prompt_text = Some(s.to_string());
-            } else if let Some(arr) = content_val.and_then(|c| c.as_array()) {
-                let all_tool_result = !arr.is_empty() && arr.iter().all(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"));
-                if !arr.is_empty() && !all_tool_result {
-                    let parts = text_blocks(content_val.unwrap());
-                    if !parts.is_empty() {
-                        prompt_text = Some(parts.join("\n"));
-                    }
-                }
-            }
-            if let Some(text) = prompt_text {
-                if !text.trim().is_empty() {
-                    if let Some((time, prompt, injected)) = current_prompt.take() {
-                        if !prompt.trim().is_empty() {
-                            entries.push((TranscriptEntry { time, prompt, answer: current_answer_parts.join("\n").trim().to_string() }, injected));
-                        }
-                    }
-                    current_answer_parts.clear();
-                    let time = format_raw_session_timestamp(rec.get("timestamp").and_then(|t| t.as_str()));
-                    current_prompt = Some((time, text, false));
-                }
-            }
-        } else if rec_type == "attachment" {
-            if let Some(text) = queued_command_prompt(&rec) {
-                if let Some((time, prompt, injected)) = current_prompt.take() {
-                    if !prompt.trim().is_empty() {
-                        entries.push((TranscriptEntry { time, prompt, answer: current_answer_parts.join("\n").trim().to_string() }, injected));
-                    }
-                }
-                current_answer_parts.clear();
-                let time = format_raw_session_timestamp(rec.get("timestamp").and_then(|t| t.as_str()));
-                current_prompt = Some((time, text, true));
-            }
-        } else if rec_type == "assistant" && current_prompt.is_some() {
-            if let Some(content_val) = rec.get("message").and_then(|m| m.get("content")) {
-                let parts = text_blocks(content_val);
-                if !parts.is_empty() {
-                    current_answer_parts.extend(parts);
-                }
-            }
-        }
+    fn finished(&self) -> Vec<(TranscriptEntry, bool)> {
+        let mut out = self.done.clone();
+        out.extend(self.current_turn());
+        out
     }
-    if let Some((time, prompt, injected)) = current_prompt.take() {
-        if !prompt.trim().is_empty() {
-            entries.push((TranscriptEntry { time, prompt, answer: current_answer_parts.join("\n").trim().to_string() }, injected));
-        }
-    }
-    entries
+}
+
+/// user 기록이 사람이 보낸 메시지면 그 글. 도구 실행 결과만 있는 기록은 새 턴이 아니다.
+fn user_prompt(rec: &serde_json::Value) -> Option<String> {
+    let content = rec.get("message")?.get("content")?;
+    let text = match content.as_str() {
+        Some(s) => s.to_string(),
+        None => text_blocks(content).join("\n"),
+    };
+    (!text.trim().is_empty()).then_some(text)
 }
 
 // 대화의 기본 출처는 claude가 직접 쓰는 원본 세션 파일이다(턴이 끝나야 기록되는 daily-journal 플러그인은 기록이 빠지거나 늦어지는 일이 잦았다).
@@ -225,7 +286,7 @@ fn journal_turns(project_name: &str, session_id: &str) -> Vec<TranscriptEntry> {
 /// 세션의 전체 대화 — 원본 세션 파일 기준, 거기서 못 읽으면 daily-journal 기록(있다면).
 pub(crate) fn get_transcript(project_name: &str, session_id: &str, cwd: &str) -> Vec<TranscriptEntry> {
     let file = session_file_path(cwd, session_id);
-    let raw = read_raw_session_transcript_cached(&file);
+    let raw = read_all_turns(&file);
     if !raw.is_empty() {
         return raw;
     }
@@ -234,57 +295,93 @@ pub(crate) fn get_transcript(project_name: &str, session_id: &str, cwd: &str) ->
 }
 
 const TAIL_WINDOWS: [u64; 3] = [256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024];
+/// 위 범위에 사용자 메시지가 하나도 없을 때 더 거슬러 올라가는 상한(긴 자율 작업 한 턴이 16MB를 넘는 경우가 있다).
+const TAIL_BACKWARD_LIMIT: u64 = 256 * 1024 * 1024;
 const TAIL_KEEP_TURNS: usize = 8;
 
-fn read_tail_with_window(file: &Path, window_idx: usize) -> Option<Vec<TranscriptEntry>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(file).ok()?;
-    let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_WINDOWS[window_idx]);
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    // 시작 위치가 줄 중간일 수 있으니 첫 줄은 버린다.
-    let body = if start > 0 { text.split_once('\n').map(|(_, rest)| rest).unwrap_or("") } else { &text };
-    Some(parse_raw_session_text(body).into_iter().map(|(e, _)| e).collect())
+/// 최근 턴이 들어 있는 곳부터 읽기 시작하는 상태를 만든다. 끝에서부터 범위를 넓히고, 그래도 없으면 마지막 사용자 메시지를 거슬러 찾는다.
+fn open_tail(file: &Path) -> std::io::Result<TurnReader> {
+    let len = std::fs::metadata(file)?.len();
+    let mut earliest = 0;
+    let mut reader = TurnReader::default();
+    for window in TAIL_WINDOWS {
+        earliest = next_line_start(file, len.saturating_sub(window), len)?;
+        reader = TurnReader::starting_at(earliest, Some(TAIL_KEEP_TURNS));
+        reader.advance(file)?;
+        if earliest == 0 || !reader.snapshot().is_empty() {
+            return Ok(reader);
+        }
+    }
+    let starts_turn = |line: &str| {
+        // 대부분의 줄은 해석하지 않고 넘긴다.
+        (line.contains("\"user\"") || line.contains("queued_command")) && {
+            let mut probe = TurnCollector::default();
+            probe.feed(line);
+            probe.current.is_some()
+        }
+    };
+    if let Some(at) = find_line_backwards(file, earliest, TAIL_BACKWARD_LIMIT, &starts_turn)? {
+        reader = TurnReader::starting_at(at, Some(TAIL_KEEP_TURNS));
+        reader.advance(file)?;
+    }
+    Ok(reader)
 }
 
-/// 파일 끝부분의 최근 턴(최대 TAIL_KEEP_TURNS개). 결과는 (수정 시각, 크기)별로 캐시한다 — 팀장이 여러 명이고 세션 파일이 수십~백 MB라(실측)
-/// 매 폴링마다 끝부분을 다시 읽고 넓히면 보드 새로고침이 수 초씩 걸린다(전송 버튼이 "전송 중..."에 오래 멈춘 원인). 파일이 바뀌어도 지난번에
-/// 성공한 범위부터 읽는다.
+/// 파일 끝부분의 최근 턴(최대 TAIL_KEEP_TURNS개). 시작 위치를 한 번 찾으면 그 뒤로는 추가된 줄만 읽는다 — 팀장이 여러 명이고 세션 파일이 수십~백 MB라(실측)
+/// 매 폴링마다 끝부분을 다시 읽고 넓히면 보드 새로고침이 수 초씩 걸린다(전송 버튼이 "전송 중..."에 오래 멈춘 원인).
 fn read_tail_turns(file: &Path) -> Vec<TranscriptEntry> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::SystemTime;
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, u64, usize, Vec<TranscriptEntry>)>>> = OnceLock::new();
-    let Ok(meta) = std::fs::metadata(file) else { return Vec::new() };
-    let (Ok(mtime), len) = (meta.modified(), meta.len()) else { return Vec::new() };
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut start_idx = 0;
-    if let Some((m, l, idx, entries)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(file) {
-        if *m == mtime && *l == len {
-            return entries.clone();
-        }
-        start_idx = *idx;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<ReaderCache<Option<TurnReader>>> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| ReaderCache::new(256)).get(file);
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let still_valid = slot.as_mut().is_some_and(|r| r.advance(file).unwrap_or(false));
+    if !still_valid {
+        *slot = open_tail(file).ok();
     }
-    let mut found: Vec<TranscriptEntry> = Vec::new();
-    let mut used = start_idx;
-    for idx in start_idx..TAIL_WINDOWS.len() {
-        used = idx;
-        let Some(entries) = read_tail_with_window(file, idx) else { break };
-        if !entries.is_empty() {
-            found = entries;
-            break;
-        }
-        if len <= TAIL_WINDOWS[idx] {
-            break; // 파일 전체를 봤는데도 없다
+    let turns: Vec<TranscriptEntry> = slot.as_ref().map(|r| r.snapshot().into_iter().map(|(e, _)| e).collect()).unwrap_or_default();
+    let extra = turns.len().saturating_sub(TAIL_KEEP_TURNS);
+    turns.into_iter().skip(extra).collect()
+}
+
+/// claude가 세션 기록에 자동으로 남기는 주제("ai-title")의 마지막 값. 처음 한 번만 전체를 훑고 그 뒤로는 추가된 줄만 본다.
+#[derive(Default)]
+struct TitleReader {
+    cursor: Option<LineCursor>,
+    title: Option<String>,
+}
+
+fn ai_title_of(line: &str) -> Option<String> {
+    if !line.contains("\"ai-title\"") {
+        return None;
+    }
+    let rec = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if rec.get("type")?.as_str()? != "ai-title" {
+        return None;
+    }
+    Some(rec.get("aiTitle")?.as_str()?.to_string()).filter(|t| !t.is_empty())
+}
+
+pub(crate) fn session_ai_title(cwd: &str, session_id: &str) -> Option<String> {
+    ai_title_in_file(&session_file_path(cwd, session_id))
+}
+
+fn ai_title_in_file(file: &Path) -> Option<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<ReaderCache<TitleReader>> = OnceLock::new();
+    if !file.exists() {
+        return None;
+    }
+    let reader = CACHE.get_or_init(|| ReaderCache::new(512)).get(file);
+    let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..2 {
+        let TitleReader { cursor, title } = &mut *reader;
+        let cursor = cursor.get_or_insert_with(|| LineCursor::starting_at(0));
+        match cursor.read_new(file, &mut |line| *title = ai_title_of(line).or(title.take())) {
+            Ok(ReadOutcome::Replaced) | Err(_) => *reader = TitleReader::default(),
+            Ok(_) => return ai_title_of(cursor.partial()).or_else(|| title.clone()),
         }
     }
-    let keep_from = found.len().saturating_sub(TAIL_KEEP_TURNS);
-    let found: Vec<TranscriptEntry> = found.into_iter().skip(keep_from).collect();
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(file.to_path_buf(), (mtime, len, used, found.clone()));
-    found
+    None
 }
 
 /// 세션의 최근 대화 몇 턴 — 파일 끝부분만 읽어서(수십 MB 파일을 폴링마다 통째로 파싱하지 않기 위해) 카드 미리보기·정체 감시에 쓴다.
@@ -301,12 +398,22 @@ pub(crate) fn recent_turns(project_name: &str, session_id: &str, cwd: &str) -> V
     journal_turns(project_name, session_id)
 }
 
+/// 세션 파일 하나의 전체 턴(이전 대화 보기용 — daily-journal은 쓰지 않는다).
+pub(crate) fn session_turns(cwd: &str, session_id: &str) -> Vec<TranscriptEntry> {
+    read_all_turns(&session_file_path(cwd, session_id))
+}
+
 /// getLeadTranscript(main.ts:2638-2643) IPC — 팀장과의 "대화" 패널용 전체 왕복 기록.
+/// 큰 파일을 처음 읽는 데 시간이 걸리므로 화면을 그리는 스레드가 아니라 별도 스레드에서 읽는다(동기 커맨드는 메인 스레드에서 돌아 창이 멈춘다).
 #[tauri::command]
-pub fn get_lead_transcript_command(lead_id: String) -> Vec<TranscriptEntry> {
-    let Some(lead) = load_leads().into_iter().find(|l| l.id == lead_id) else { return Vec::new() };
-    let project_name = resolve_project_name(&lead.session_id, &lead.target_dir);
-    get_transcript(&project_name, &lead.session_id, &lead.target_dir)
+pub async fn get_lead_transcript_command(lead_id: String) -> Result<Vec<TranscriptEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        let Some(lead) = load_leads().into_iter().find(|l| l.id == lead_id) else { return Vec::new() };
+        let project_name = resolve_project_name(&lead.session_id, &lead.target_dir);
+        get_transcript(&project_name, &lead.session_id, &lead.target_dir)
+    })
+    .await
+    .map_err(|e| format!("대화 기록을 읽는 작업이 중단됐습니다: {e}"))
 }
 
 #[cfg(test)]
@@ -317,6 +424,17 @@ mod tests {
     fn format_raw_session_timestamp_returns_empty_for_missing_or_invalid() {
         assert_eq!(format_raw_session_timestamp(None), "");
         assert_eq!(format_raw_session_timestamp(Some("not-a-date")), "");
+    }
+
+    fn parse_raw_session_file(file: &Path) -> Vec<(TranscriptEntry, bool)> {
+        let mut reader = TurnReader::default();
+        assert!(reader.advance(file).unwrap());
+        reader.snapshot()
+    }
+
+    fn append(file: &Path, text: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
     }
 
     fn read_raw_session_transcript_from_file(file: &Path) -> Vec<TranscriptEntry> {
@@ -445,18 +563,94 @@ mod tests {
     }
 
     #[test]
-    fn session_file_path_in_ignores_unrelated_folder_with_similar_prefix() {
-        // "g1cl-mgt2" 같은 무관한 다른 프로젝트 폴더가 우연히 같은 문자열로 시작한다고 해서
-        // 잘못 집으면 안 된다 — 접두사가 정확히 "--claude-worktrees-"로 이어질 때만 인정한다.
-        let dir = temp_projects_dir("unrelated");
-        let unrelated_dir = dir.join("C--Users-x-g1cl-mgt2");
-        std::fs::create_dir_all(&unrelated_dir).unwrap();
-        std::fs::write(unrelated_dir.join("sess1.jsonl"), "").unwrap();
+    fn session_file_path_in_finally_looks_in_every_project_folder_but_prefers_the_worktree() {
+        // 세션이 도중에 전혀 다른 폴더로 옮겨 가면 등록된 폴더에도 worktree에도 파일이 없다 — 같은 sessionId의 파일을 다른 폴더에서 찾는다.
+        let dir = temp_projects_dir("elsewhere");
+        let other = dir.join("D--work-other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("sess1.jsonl"), "").unwrap();
+        std::fs::write(other.join("sess2.jsonl"), "").unwrap();
+        assert_eq!(session_file_path_in(&dir, "C:\\Users\\x\\g1cl-mgt", "sess1"), other.join("sess1.jsonl"));
 
-        let result = session_file_path_in(&dir, "C:\\Users\\x\\g1cl-mgt", "sess1");
-        assert_eq!(result, dir.join("C--Users-x-g1cl-mgt").join("sess1.jsonl"), "무관한 폴더를 집으면 안 되고, 못 찾았으니 원래 기대 경로로 폴백해야 한다");
+        let worktree = dir.join("C--Users-x-g1cl-mgt--claude-worktrees-w");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("sess2.jsonl"), "").unwrap();
+        assert_eq!(session_file_path_in(&dir, "C:\\Users\\x\\g1cl-mgt", "sess2"), worktree.join("sess2.jsonl"));
+        // 다른 세션의 파일을 대신 집지 않는다
+        let expected = dir.join("C--Users-x-g1cl-mgt").join("sess3.jsonl");
+        assert_eq!(session_file_path_in(&dir, "C:\\Users\\x\\g1cl-mgt", "sess3"), expected);
 
+        // 찾은 위치를 기억하더라도 파일이 사라지면 다시 찾고, 등록된 폴더에 생기면 그쪽을 쓴다
+        std::fs::remove_file(other.join("sess1.jsonl")).unwrap();
+        let direct = dir.join("C--Users-x-g1cl-mgt");
+        assert_eq!(session_file_path_in(&dir, "C:\\Users\\x\\g1cl-mgt", "sess1"), direct.join("sess1.jsonl"));
+        std::fs::create_dir_all(&direct).unwrap();
+        std::fs::write(direct.join("sess3.jsonl"), "").unwrap();
+        assert!(session_file_path_in(&dir, "C:\\Users\\x\\g1cl-mgt", "sess3").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_ids_that_are_not_plain_names_never_reach_another_file() {
+        let dir = temp_projects_dir("traversal");
+        std::fs::create_dir_all(dir.join("C--proj")).unwrap();
+        std::fs::write(dir.join("secret.jsonl"), "x").unwrap();
+        for bad in ["../secret", "..\\secret", "", "a/b", "C:\\x"] {
+            let p = session_file_path_in(&dir, "C:\\proj", bad);
+            assert!(!p.exists() && p.starts_with(dir.join("C--proj")), "{bad} -> {p:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appended_turns_are_added_without_losing_or_repeating_earlier_ones() {
+        let path = temp_jsonl_path("incremental");
+        std::fs::write(&path, format!("{}\n{}\n", user_line("2026-09-17T03:00:00Z", "질문1"), assistant_line("2026-09-17T03:00:01Z", "답1"))).unwrap();
+        assert_eq!(read_all_turns(&path).len(), 1);
+        // 다음 줄을 쓰는 중 — 반쪽 줄은 무시하고, 완성되면 한 번만 나온다
+        let next = user_line("2026-09-17T03:01:00Z", "질문2");
+        let (a, b) = next.split_at(next.len() / 2);
+        append(&path, a);
+        assert_eq!(read_all_turns(&path).len(), 1);
+        append(&path, &format!("{b}\n{}\n", assistant_line("2026-09-17T03:01:01Z", "답2")));
+        let turns = read_all_turns(&path);
+        assert_eq!(turns.iter().map(|t| (t.prompt.as_str(), t.answer.as_str())).collect::<Vec<_>>(), vec![("질문1", "답1"), ("질문2", "답2")]);
+        // 이어지는 답변은 마지막 턴에 붙는다
+        append(&path, &format!("{}\n", assistant_line("2026-09-17T03:01:02Z", "답2-계속")));
+        assert_eq!(read_all_turns(&path)[1].answer, "답2\n답2-계속");
+        // 파일이 통째로 바뀌면 옛 내용이 남지 않는다
+        std::fs::write(&path, format!("{}\n", user_line("2026-09-18T03:00:00Z", "새 파일"))).unwrap();
+        assert_eq!(read_all_turns(&path).iter().map(|t| t.prompt.as_str()).collect::<Vec<_>>(), vec!["새 파일"]);
+        let _ = std::fs::remove_file(&path);
+        assert!(read_all_turns(&path).is_empty());
+    }
+
+    #[test]
+    fn a_turn_longer_than_the_largest_window_still_has_a_preview() {
+        let path = temp_jsonl_path("tail-huge");
+        let filler = assistant_line("2026-09-17T03:00:02Z", &"긴 자율 작업 ".repeat(4000));
+        let mut text = format!("{}\n", user_line("2026-09-17T03:00:00Z", "아주 오래된 질문"));
+        while (text.len() as u64) < TAIL_WINDOWS[2] + 1024 * 1024 {
+            text.push_str(&filler);
+            text.push('\n');
+        }
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(read_tail_turns(&path).last().map(|t| t.prompt.clone()).as_deref(), Some("아주 오래된 질문"));
+        append(&path, &format!("{}\n", user_line("2026-09-17T04:00:00Z", "새 질문")));
+        assert_eq!(read_tail_turns(&path).last().map(|t| t.prompt.clone()).as_deref(), Some("새 질문"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_latest_ai_title_is_followed_as_the_file_grows() {
+        let path = temp_jsonl_path("title");
+        let title = |t: &str| serde_json::json!({ "type": "ai-title", "aiTitle": t }).to_string();
+        std::fs::write(&path, format!("{}\n{}\n", title("첫 제목"), user_line("2026-09-17T03:00:00Z", "본문에 \"ai-title\"이 있어도"))).unwrap();
+        assert_eq!(ai_title_in_file(&path).as_deref(), Some("첫 제목"));
+        append(&path, &format!("{}\n", title("바뀐 제목")));
+        assert_eq!(ai_title_in_file(&path).as_deref(), Some("바뀐 제목"));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(ai_title_in_file(&path), None);
     }
 
     #[test]

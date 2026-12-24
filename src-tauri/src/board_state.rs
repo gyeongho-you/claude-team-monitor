@@ -366,6 +366,7 @@ mod tests {
             background_only: None,
             background_tasks: None,
             model: None,
+            previous_session_count: 0,
         }
     }
 

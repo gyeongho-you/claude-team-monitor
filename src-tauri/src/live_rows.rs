@@ -3,7 +3,7 @@ use crate::board_state::{prune_missing_keys, state, track_first_miss, FirstMissR
 use crate::claude_readiness::check_directory_claude_ready;
 use crate::logging::log_critical;
 use crate::member_requests::{load_pending_requests, MemberRequest};
-use crate::paths::{daily_journal_dir, projects_dir, session_edits_dir};
+use crate::paths::{daily_journal_dir, session_edits_dir};
 use crate::session_registry::{load_leads, load_members, register_member, register_member_in, with_leads_lock, LeadRecord, MemberRecord};
 use crate::stall_watchdog::{list_stall_alerts_for_ui, StallAlertForUi};
 use crate::timing::{now_ms, LEAD_OFFLINE_GRACE_MS, MEMBER_CLEANUP_GRACE_MS, MEMBER_MISS_GRACE_MS};
@@ -169,6 +169,9 @@ pub struct SessionRow {
     // 이 세션의 모델(데몬이 저장한 --model, 예: "opus"). 없으면 claude 기본값.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    // 팀장 행일 때만: 볼 수 있는 이전 대화 개수(0이면 화면이 이전 대화 버튼을 숨긴다).
+    #[serde(rename = "previousSessionCount")]
+    pub previous_session_count: usize,
 }
 
 fn build_row(agent: AgentEntry, lead: Option<&LeadRecord>, member: Option<&MemberRecord>) -> SessionRow {
@@ -197,6 +200,7 @@ fn build_row(agent: AgentEntry, lead: Option<&LeadRecord>, member: Option<&Membe
         model: agent.id.as_deref().and_then(crate::session_model::read_model),
         background_only: if is_lead && agent.status.as_deref() == Some("busy") { agent.id.as_deref().and_then(crate::subagents::live_background_only) } else { None },
         last_active_at: None,
+        previous_session_count: lead.map_or(0, crate::previous_sessions::previous_session_count),
         project_name,
         preview,
         is_lead,
@@ -227,31 +231,6 @@ pub(crate) fn encode_project_dir_name(cwd: &str) -> String {
     cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-// getSessionAiTitle(main.ts)와 동일 — claude CLI가 세션 트랜스크립트(jsonl)에 자동 생성해 남기는
-// 세션 주제("ai-title" 레코드)를 찾는다. leads.json 캐싱 백필은 이번 포팅 범위 밖이라(읽기 전용)
-// 매번 다시 찾지만, jsonl 한 번 훑는 정도라 비용은 낮다.
-fn get_session_ai_title(session_id: &str, cwd: &str) -> Option<String> {
-    let file = projects_dir().join(encode_project_dir_name(cwd)).join(format!("{session_id}.jsonl"));
-    let content = fs::read_to_string(&file).ok()?;
-    let mut title = None;
-    for line in content.lines() {
-        if !line.contains("\"type\":\"ai-title\"") {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            if v.get("type").and_then(|t| t.as_str()) == Some("ai-title") {
-                if let Some(t) = v.get("aiTitle").and_then(|t| t.as_str()) {
-                    if !t.is_empty() {
-                        title = Some(t.to_string());
-                    }
-                }
-            }
-        }
-        // 손상된 줄은 원본과 동일하게 건너뛴다.
-    }
-    title
-}
-
 // hasLiveMember(lib/leadPresence.js)와 동일 — 팀장 자신은 안 떠있어도 그 팀장이 등록한 팀원 중
 // 하나라도 살아있으면 "이 팀장의 일이 아직 끝나지 않았다"고 본다. pub(crate): lead_admin.rs의
 // deleteLeadHistory 포팅이 "살아있는 팀장(또는 그 소속 팀원)"을 판정하는 데 그대로 재사용한다.
@@ -264,7 +243,7 @@ pub(crate) fn has_live_member(lead_id: &str, members: &[MemberRecord], agent_ids
 // 직접 구성한다(pid/status/state/waitingFor은 알 길이 없어 전부 없음).
 fn build_lead_record_row(lead: &LeadRecord, offline: bool) -> SessionRow {
     let project_name = resolve_project_name(&lead.session_id, &lead.target_dir);
-    let name = lead.ai_title.clone().or_else(|| get_session_ai_title(&lead.session_id, &lead.target_dir));
+    let name = lead.ai_title.clone().or_else(|| crate::transcript::session_ai_title(&lead.target_dir, &lead.session_id));
     let preview = get_latest_preview(&project_name, &lead.session_id, &lead.target_dir);
     SessionRow {
         agent: AgentEntry {
@@ -295,6 +274,7 @@ fn build_lead_record_row(lead: &LeadRecord, offline: bool) -> SessionRow {
         background_only: None,
         background_tasks: None,
         model: None,
+        previous_session_count: crate::previous_sessions::previous_session_count(lead),
     }
 }
 
@@ -569,12 +549,19 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
     // reconcileLeadIds(main.ts:1585-1592)와 동일한 순서 — leads.json 쓰기가 필요해서
     // with_leads_lock으로 감싼다(E-1/E-2 lost-update 방지 규칙). 순수 읽기만 하던 이 함수가
     // 이번에 처음으로 leads.json에 쓰기 시작하므로 반드시 이 락을 거쳐야 한다.
-    let (mut leads, lead_renames) = with_leads_lock(|leads_mut| {
+    let reconciled = with_leads_lock(|leads_mut| {
         let renames = reconcile_lead_ids(&agents, leads_mut);
         let dirty = !renames.is_empty();
         (dirty, (leads_mut.clone(), renames))
     })
     .await;
+    let (mut leads, lead_renames) = reconciled.unwrap_or_else(|e| {
+        // 바로잡은 id를 저장하지 못했으면 소속 팀원·요청도 옮기지 않는다(기록과 어긋난다). 이번 화면만 바로잡은 값으로 그리고 다음 폴링이 다시 시도한다.
+        log_critical(&format!("[live_rows] 바뀐 팀장 id를 저장하지 못했습니다(다음 갱신 때 다시 시도합니다): {e}"));
+        let mut leads = load_leads();
+        reconcile_lead_ids(&agents, &mut leads);
+        (leads, Vec::new())
+    });
 
     // 팀장 id가 바로잡혔으면, 그 팀장 소속 팀원들의 leadId도 같이 옮겨써야 한다 — 안 하면 팀장
     // id는 바로잡히는데 그 팀원들은 계속 "소속 팀장 없음"으로 잘못 보인다(F-1과 같은 원리).
@@ -584,6 +571,9 @@ async fn get_live_session_rows_inner_impl() -> Vec<SessionRow> {
             if let Some(&new_lead_id) = rename_map.get(m.lead_id.as_str()) {
                 register_member(&MemberRecord { lead_id: new_lead_id.to_string(), ..m });
             }
+        }
+        for (old_id, new_id) in &lead_renames {
+            crate::member_requests::migrate_pending_requests_lead_id(old_id, new_id);
         }
     }
 

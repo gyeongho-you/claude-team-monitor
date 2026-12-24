@@ -49,6 +49,11 @@
               <input type="checkbox" id="auto-stall-nudge-toggle" /> 정체 시 자동 진행 지시
             </label>
           </div>
+          <div id="chat-view-switch" class="chat-view-switch" hidden>
+            <button id="chat-view-current-btn" title="지금 이어지고 있는 대화를 봅니다">현재 대화</button>
+            <button id="chat-view-previous-btn" title="새 작업 시작(맥락 초기화) 전에 나눈 대화를 읽기 전용으로 봅니다">이전 대화</button>
+            <select id="chat-view-session" aria-label="볼 이전 대화 선택" hidden></select>
+          </div>
           <div id="lead-members-chips"></div>
           <div id="chat-find-bar" hidden>
             <input type="text" id="chat-find-input" placeholder="채팅에서 찾기" />
@@ -69,7 +74,7 @@
             <span id="chat-attach-hint">첨부한 파일의 경로가 메시지와 함께 전달됩니다 (끌어다 놓기·이미지 Ctrl+V 가능)</span>
           </div>
           <div id="restart-lead-panel" class="modal-panel" role="dialog" aria-modal="true" aria-label="팀장 다시 시작" hidden>
-            <p class="form-hint">지금 대화 맥락을 이어받지 않고, 같은 디렉토리에서 완전히 새 세션을 시작합니다. 이 팀장 카드(이름표)는 그대로 유지되고 내용만 새로워집니다 — 예전 대화가 필요하면 다시 못 부릅니다.</p>
+            <p class="form-hint">지금 대화 맥락을 이어받지 않고, 같은 디렉토리에서 완전히 새 세션을 시작합니다. 이 팀장 카드(이름표)는 그대로 유지되고 내용만 새로워집니다 — 예전 대화는 대화창 위 "이전 대화"에서 읽을 수만 있고 이어서 시킬 수는 없습니다.</p>
             <div id="restart-pending-warning" class="pending-warning" hidden></div>
             <textarea id="restart-instruction" placeholder="새 작업 지시 (비우면 기본 지시로 시작)"></textarea>
             <button id="restart-confirm-btn">새로 시작</button>
@@ -577,6 +582,7 @@
         <h3>4. 히스토리 탭 — 지난 작업 이어하기</h3>
         <img src="help/04-history-tab.png" alt="히스토리 탭" />
         <p>지금은 오프라인인(껐거나 재시작 대기 중인) 팀장들이 여기 모입니다. 카드를 누르면 작업 탭으로 이동해 그 팀장과의 대화를 그대로 이어갈 수 있고(메시지를 보내면 자동으로 다시 깨어남), "새 작업 시작"을 누르면 이전 대화 없이 완전히 새로 시작할 수도 있습니다. 삭제 버튼은 이 앱의 추적 기록만 지우고, 실제 대화 파일은 건드리지 않습니다.</p>
+        <p>"새 작업 시작"으로 맥락을 초기화하기 전의 대화는 카드의 <strong>이전 대화 N개</strong> 버튼이나 대화창 위의 <strong>이전 대화</strong>에서 읽을 수 있습니다(읽기 전용). Claude가 오래된 대화 파일을 정리하면 목록에서 빠집니다.</p>
       </section>
       <section class="help-section" data-help="settings" hidden>
         <h3>5. 팀장/팀원 셋팅 탭 — 즐겨찾기와 템플릿</h3>
@@ -712,6 +718,8 @@
   <script src="lib/cleanupGrouping.js"></script>
   <script src="lib/chatDelivery.js"></script>
   <script src="lib/chatAttachments.js"></script>
+  <script src="lib/chatView.js"></script>
+  <script src="lib/requestDecision.js"></script>
   <script src="tauri-bridge.js"></script>
   <script src="lib/inputDiag.js"></script>
   <script src="renderer.js"></script>

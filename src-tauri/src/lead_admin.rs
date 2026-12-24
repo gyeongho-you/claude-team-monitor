@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 #[tauri::command]
-pub async fn set_lead_auto_stall_nudge_command(lead_id: String, value: bool) -> Vec<LeadRecord> {
+pub async fn set_lead_auto_stall_nudge_command(lead_id: String, value: bool) -> Result<Vec<LeadRecord>, String> {
     with_leads_lock(move |leads| {
         let Some(lead) = leads.iter_mut().find(|l| l.id == lead_id) else {
             return (false, leads.clone());
@@ -22,7 +22,7 @@ pub async fn set_lead_auto_stall_nudge_command(lead_id: String, value: bool) -> 
 }
 
 #[tauri::command]
-pub async fn update_lead_label_command(lead_id: String, label: String) -> Vec<LeadRecord> {
+pub async fn update_lead_label_command(lead_id: String, label: String) -> Result<Vec<LeadRecord>, String> {
     with_leads_lock(move |leads| {
         let Some(lead) = leads.iter_mut().find(|l| l.id == lead_id) else {
             return (false, leads.clone());
@@ -66,13 +66,26 @@ pub async fn delete_lead_history_command(internal_id: String) -> DeleteLeadHisto
         };
     }
 
-    with_leads_lock(move |leads| {
+    match remove_lead_record_at(&crate::paths::leads_path(), &crate::paths::session_history_path(), &internal_id).await {
+        Ok(()) => DeleteLeadHistoryResult { success: true, error: None },
+        Err(e) => DeleteLeadHistoryResult { success: false, error: Some(e) },
+    }
+}
+
+/// 팀장 기록과 그 팀장의 이전 세션 번호를 지운다(대화 파일은 건드리지 않는다). 기록 삭제가 저장되지 않으면 번호도 남겨 둔다.
+async fn remove_lead_record_at(leads_path: &std::path::Path, history_path: &std::path::Path, internal_id: &str) -> Result<(), String> {
+    let removed = crate::session_registry::update_leads_required_at(leads_path, |leads| {
         let before = leads.len();
-        leads.retain(|l| l.internal_id.as_deref() != Some(internal_id.as_str()));
-        (leads.len() != before, ())
+        leads.retain(|l| l.internal_id.as_deref() != Some(internal_id));
+        (leads.len() != before).then_some(())
     })
     .await;
-    DeleteLeadHistoryResult { success: true, error: None }
+    removed.map_err(|e| e.to_string())?;
+    if let Err(e) = crate::session_history::forget_lead_at(history_path, internal_id) {
+        // 팀장 기록은 이미 지워졌으므로 삭제 자체는 성공이다 — 남은 번호는 어느 화면에서도 쓰이지 않는다.
+        crate::logging::log_critical(&format!("[delete_lead_history] 이전 세션 번호를 지우지 못했습니다: {e}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -109,14 +122,15 @@ mod tests {
     async fn auto_stall_nudge_mutate_only_touches_matching_lead() {
         let path = temp_leads_path("nudge");
         let lock = AsyncMutex::new(());
-        crate::session_registry::save_leads_to(&path, &[fake_lead("lead-a", "ia"), fake_lead("lead-b", "ib")]);
+        crate::session_registry::save_leads_to(&path, &[fake_lead("lead-a", "ia"), fake_lead("lead-b", "ib")]).unwrap();
 
         let after = with_leads_lock_at(&path, &lock, |leads| {
             let Some(lead) = leads.iter_mut().find(|l| l.id == "lead-a") else { return (false, leads.clone()) };
             lead.auto_stall_nudge = Some(true);
             (true, leads.clone())
         })
-        .await;
+        .await
+        .unwrap();
         assert_eq!(after.iter().find(|l| l.id == "lead-a").unwrap().auto_stall_nudge, Some(true));
         assert_eq!(after.iter().find(|l| l.id == "lead-b").unwrap().auto_stall_nudge, None, "다른 팀장은 안 건드려야 한다");
 
@@ -127,14 +141,15 @@ mod tests {
     async fn update_label_trims_whitespace() {
         let path = temp_leads_path("label");
         let lock = AsyncMutex::new(());
-        crate::session_registry::save_leads_to(&path, &[fake_lead("lead-a", "ia")]);
+        crate::session_registry::save_leads_to(&path, &[fake_lead("lead-a", "ia")]).unwrap();
 
         let after = with_leads_lock_at(&path, &lock, |leads| {
             let Some(lead) = leads.iter_mut().find(|l| l.id == "lead-a") else { return (false, leads.clone()) };
             lead.label = Some("  라벨  ".trim().to_string());
             (true, leads.clone())
         })
-        .await;
+        .await
+        .unwrap();
         assert_eq!(after[0].label.as_deref(), Some("라벨"));
 
         let _ = std::fs::remove_file(&path);
@@ -146,5 +161,31 @@ mod tests {
         let result = delete_lead_history_command("definitely-not-a-real-internal-id-xyz".to_string()).await;
         assert!(!result.success);
         assert!(result.error.unwrap().contains("찾을 수 없습니다"));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_lead_also_forgets_its_previous_sessions_but_keeps_others() {
+        let leads = temp_leads_path("delete");
+        let history = temp_leads_path("delete-history");
+        crate::session_registry::save_leads_to(&leads, &[fake_lead("lead-a", "ia"), fake_lead("lead-b", "ib")]).unwrap();
+        crate::session_history::remember_replaced_session_at(&history, "ia", "s1", "s2");
+        crate::session_history::remember_replaced_session_at(&history, "ib", "s3", "s4");
+        remove_lead_record_at(&leads, &history, "ia").await.unwrap();
+        assert_eq!(crate::session_registry::load_leads_from(&leads).len(), 1);
+        assert!(crate::session_history::previous_session_ids_at(&history, "ia").is_empty());
+        assert_eq!(crate::session_history::previous_session_ids_at(&history, "ib"), vec!["s3".to_string()]);
+        let _ = std::fs::remove_file(&leads);
+        let _ = std::fs::remove_file(&history);
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_is_reported_and_keeps_the_session_numbers() {
+        let dir = temp_leads_path("delete-fail");
+        std::fs::create_dir_all(dir.join("leads.json").join("x")).unwrap(); // 파일 자리에 디렉토리 — 읽기도 쓰기도 실패한다
+        let history = dir.join("history.json");
+        crate::session_history::remember_replaced_session_at(&history, "ia", "s1", "s2");
+        assert!(remove_lead_record_at(&dir.join("leads.json"), &history, "ia").await.is_err());
+        assert_eq!(crate::session_history::previous_session_ids_at(&history, "ia"), vec!["s1".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

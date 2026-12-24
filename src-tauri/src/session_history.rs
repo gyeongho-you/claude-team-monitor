@@ -45,6 +45,19 @@ pub(crate) fn remember_replaced_session_at(path: &Path, internal_id: &str, old_s
     }
 }
 
+/// 팀장 기록을 지울 때 그 팀장의 이전 세션 번호도 지운다. 대화 파일은 건드리지 않는다.
+pub(crate) fn forget_lead_at(path: &Path, internal_id: &str) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = lock_file_for(path);
+    let mut all = read_at(path);
+    if all.remove(internal_id).is_none() {
+        return Ok(());
+    }
+    write_json_file_atomic(path, &all)
+}
+
 /// 이 팀장의 이전 세션 id들(오래된 것부터).
 pub fn previous_session_ids(internal_id: &str) -> Vec<String> {
     previous_session_ids_at(&history_path(), internal_id)

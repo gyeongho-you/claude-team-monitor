@@ -26,8 +26,8 @@ pub struct LeadRecord {
     pub label: Option<String>,
     // claude가 자동 생성한 세션 주제 — main.ts는 한 번 찾으면 leads.json에 캐싱해서 다음부터는
     // 세션 파일을 다시 안 읽는다. 이번 포팅은 읽기 전용이라(leads.json 쓰기 경로 없음) 그 캐싱
-    // 백필은 아직 안 하고, 폴링마다 get_session_ai_title로 다시 찾는다(작은 jsonl 한 번 훑는 정도라
-    // 비용은 낮다) — leads.json에 이미 캐싱돼 있으면(Electron 시절 등) 그 값을 우선 쓴다.
+    // 백필은 아직 안 하고, 폴링마다 transcript::session_ai_title로 찾는다(파일에 늘어난 부분만
+    // 읽는다) — leads.json에 이미 캐싱돼 있으면(Electron 시절 등) 그 값을 우선 쓴다.
     #[serde(rename = "aiTitle", default, skip_serializing_if = "Option::is_none")]
     pub ai_title: Option<String>,
     #[serde(rename = "internalId", default)]
@@ -140,7 +140,9 @@ pub(crate) fn load_leads_from(path: &Path) -> Vec<LeadRecord> {
         }
     }
     if dirty {
-        save_leads_to(path, &leads);
+        if let Err(e) = save_leads_to(path, &leads) {
+            crate::logging::log_critical(&format!("[load_leads] internalId를 채운 leads.json을 저장하지 못했습니다(다음에 읽을 때 다시 시도합니다): {e}"));
+        }
     }
     apply_approvals_shadow(path, &mut leads);
     leads
@@ -181,15 +183,41 @@ pub(crate) fn read_approvals_shadow(leads: &Path) -> Option<HashMap<String, Vec<
     }
 }
 
-fn write_approvals_shadow(leads_file: &Path, leads: &[LeadRecord]) {
-    let map: HashMap<String, Vec<String>> = leads.iter().map(|l| (lead_shadow_key(l.internal_id.as_deref(), &l.id), l.approved_members.clone())).collect();
+fn approvals_map(leads: &[LeadRecord]) -> HashMap<String, Vec<String>> {
+    leads.iter().map(|l| (lead_shadow_key(l.internal_id.as_deref(), &l.id), l.approved_members.clone())).collect()
+}
+
+fn write_approvals_shadow_map(leads_file: &Path, map: &HashMap<String, Vec<String>>) -> std::io::Result<()> {
     let p = approvals_shadow_path_for(leads_file);
     if let Some(dir) = p.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if let Err(e) = write_json_file_atomic(&p, &map) {
+    write_json_file_atomic(&p, map)
+}
+
+fn write_approvals_shadow(leads_file: &Path, leads: &[LeadRecord]) {
+    if let Err(e) = write_approvals_shadow_map(leads_file, &approvals_map(leads)) {
         eprintln!("[approvals_shadow] 승인 사본 저장 실패: {e}");
     }
+}
+
+/// 새로 승인된 항목을 leads.json보다 먼저 사본에 넣는다. 사본에 없는 승인은 다음에 읽을 때 "앱 밖에서 추가된 것"으로 보고 버려지므로,
+/// 사본 저장이 실패했는데 leads.json만 저장하면 승인이 성공한 것처럼 보였다가 조용히 사라진다. 옛 항목은 지우지 않고 합친다(뒤이은 leads.json 저장이 실패해도 기존 승인이 유지되게).
+fn add_new_approvals_to_shadow(leads_file: &Path, leads: &[LeadRecord]) -> std::io::Result<()> {
+    let Some(mut merged) = read_approvals_shadow(leads_file) else {
+        return write_approvals_shadow_map(leads_file, &approvals_map(leads));
+    };
+    let mut changed = false;
+    for (key, dirs) in approvals_map(leads) {
+        for d in dirs {
+            let known = merged.entry(key.clone()).or_default();
+            if !known.contains(&d) {
+                known.push(d);
+                changed = true;
+            }
+        }
+    }
+    if changed { write_approvals_shadow_map(leads_file, &merged) } else { Ok(()) }
 }
 
 /// 사본에 없는 승인 항목을 제거한다. 사본이 아직 없으면(처음 실행·업데이트 직후) 지금 파일의 내용을 그대로 인정하고 사본을 만든다.
@@ -231,11 +259,15 @@ pub(crate) fn shadow_filtered_approvals(leads_file: &Path, internal_id: Option<&
 // §3-1) — 이 함수를 직접 pub으로 열어두면 "락을 깜빡하고 load_leads()/save_leads()를 직접
 // 짝지어 쓰는" 실수가 컴파일은 되면서 조용히 재발할 수 있다. 그래서 이 모듈 밖에서는 애초에 호출할
 // 방법이 없게 막아둔다(A-1의 "타입 시스템으로 강제" 정신을 이 범위에 적용한 것).
-pub(crate) fn save_leads_to(path: &Path, leads: &[LeadRecord]) {
-    match write_json_file_atomic(path, &leads) {
-        Ok(()) => write_approvals_shadow(path, leads),
-        Err(e) => eprintln!("[save_leads] leads.json 저장 실패: {e}"),
-    }
+//
+// Err면 leads.json은 바뀌지 않은 것이다(승인 사본을 먼저 넓히고, leads.json 저장이 마지막 관문이다). 호출부는 이 결과를 무시하면 안 된다 —
+// 저장 실패를 출력만 하던 시절에는 재시작이 "성공"으로 끝나고도 기록은 옛 세션을 가리켰다.
+pub(crate) fn save_leads_to(path: &Path, leads: &[LeadRecord]) -> Result<(), String> {
+    add_new_approvals_to_shadow(path, leads).map_err(|e| format!("승인 사본을 저장하지 못했습니다: {e}"))?;
+    write_json_file_atomic(path, &leads).map_err(|e| format!("팀장 목록(leads.json)을 저장하지 못했습니다: {e}"))?;
+    // 여기서부터는 빠진 항목을 정리하는 단계라 실패해도 승인이 사라지지 않는다(사본이 조금 넓게 남을 뿐이다).
+    write_approvals_shadow(path, leads);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -264,7 +296,8 @@ fn leads_lock() -> &'static AsyncMutex<()> {
 /// 불필요한 디스크 쓰기를 피한다. `mutate`는 락을 쥔 채로 동기적으로 실행되므로 그 안에서
 /// `.await`를 쓰면 안 된다(파일 I/O 자체는 작은 JSON이라 빠르므로 별도 스레드로 옮기지 않는다 —
 /// 다른 호출부들도 이미 load_leads()/save_leads()를 async fn 안에서 직접 동기 호출한다).
-pub async fn with_leads_lock<F, R>(mutate: F) -> R
+/// 저장이 필요했는데 실패하면 Err — 이때 `mutate`가 만든 변경은 디스크에 하나도 반영되지 않았다.
+pub async fn with_leads_lock<F, R>(mutate: F) -> Result<R, String>
 where
     F: FnOnce(&mut Vec<LeadRecord>) -> (bool, R),
 {
@@ -272,7 +305,7 @@ where
     with_leads_lock_at(&leads_path(), leads_lock(), mutate).await
 }
 
-pub(crate) async fn with_leads_lock_at<F, R>(path: &Path, lock: &AsyncMutex<()>, mutate: F) -> R
+pub(crate) async fn with_leads_lock_at<F, R>(path: &Path, lock: &AsyncMutex<()>, mutate: F) -> Result<R, String>
 where
     F: FnOnce(&mut Vec<LeadRecord>) -> (bool, R),
 {
@@ -282,9 +315,60 @@ where
     let mut leads = load_leads_from(path);
     let (dirty, result) = mutate(&mut leads);
     if dirty {
-        save_leads_to(path, &leads);
+        save_leads_to(path, &leads)?;
     }
-    result
+    Ok(result)
+}
+
+/// 반드시 반영돼야 하는 변경의 실패 이유.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LeadsUpdateError {
+    /// 고칠 팀장 기록이 없다(삭제됐거나, 파일을 읽지 못해 빈 목록으로 보였다).
+    NotFound,
+    Save(String),
+}
+
+impl std::fmt::Display for LeadsUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "팀장 기록을 찾을 수 없습니다(삭제됐거나 파일을 읽지 못했습니다)."),
+            Self::Save(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+const REQUIRED_UPDATE_RETRY_DELAYS_MS: [u64; 2] = [200, 500];
+
+/// 반영되지 않으면 안 되는 leads.json 변경용 — `mutate`가 None(대상 없음)을 돌려주거나 저장에 실패하면 최신 내용을 다시 읽어 짧게 재시도하고, 그래도 안 되면 이유를 돌려준다.
+/// (OneDrive·백신이 파일을 잠깐 잡으면 읽기는 빈 목록, 쓰기는 거부로 나타나는데 대개 금방 풀린다.)
+pub(crate) async fn update_leads_required<F, R>(mutate: F) -> Result<R, LeadsUpdateError>
+where
+    F: FnMut(&mut Vec<LeadRecord>) -> Option<R>,
+{
+    migrate_legacy_leads_path_if_needed();
+    update_leads_required_at(&leads_path(), mutate).await
+}
+
+pub(crate) async fn update_leads_required_at<F, R>(path: &Path, mut mutate: F) -> Result<R, LeadsUpdateError>
+where
+    F: FnMut(&mut Vec<LeadRecord>) -> Option<R>,
+{
+    let mut attempt = 0;
+    loop {
+        let outcome = with_leads_lock_at(path, leads_lock(), |leads| {
+            let r = mutate(leads);
+            (r.is_some(), r)
+        })
+        .await;
+        let error = match outcome {
+            Ok(Some(r)) => return Ok(r),
+            Ok(None) => LeadsUpdateError::NotFound,
+            Err(e) => LeadsUpdateError::Save(e),
+        };
+        let Some(delay) = REQUIRED_UPDATE_RETRY_DELAYS_MS.get(attempt) else { return Err(error) };
+        attempt += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
+    }
 }
 
 // loadMembers(main.ts)와 동일 — 팀원별로 파일 하나(memberId.json)씩 흩어져 있다. 실제 경로를
@@ -534,7 +618,7 @@ mod approval_shadow_tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("leads.json");
         // 앱이 저장: 승인 1개
-        save_leads_to(&path, &[lead("a", &["C:/ok"])]);
+        save_leads_to(&path, &[lead("a", &["C:/ok"])]).unwrap();
         assert_eq!(load_leads_from(&path)[0].approved_members, vec!["C:/ok"]);
         // 팀장이 파일을 직접 고쳐 승인을 늘리고, 새 팀장 레코드도 승인과 함께 끼워 넣음
         let tampered = serde_json::json!([
@@ -548,7 +632,7 @@ mod approval_shadow_tests {
         // 앱이 정상 경로로 승인을 추가하면(저장) 그 다음부터는 인정된다
         let mut l = loaded;
         l[0].approved_members.push("C:/new".into());
-        save_leads_to(&path, &l);
+        save_leads_to(&path, &l).unwrap();
         assert_eq!(load_leads_from(&path)[0].approved_members, vec!["C:/ok", "C:/new"]);
     }
 
@@ -557,7 +641,7 @@ mod approval_shadow_tests {
         let dir = std::env::temp_dir().join(format!("ctm_shadow_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("leads.json");
-        save_leads_to(&path, &[lead("a", &["C:/ok"])]);
+        save_leads_to(&path, &[lead("a", &["C:/ok"])]).unwrap();
         fs::write(approvals_shadow_path_for(&path), b"{ not json").unwrap();
         let loaded = load_leads_from(&path);
         assert_eq!(loaded[0].approved_members, vec!["C:/ok"], "사본이 깨져도 사용자의 승인이 사라지면 안 된다");
@@ -704,7 +788,7 @@ mod tests {
             fake_lead_for_race("race-a", "lead-a", "session-a-orig"),
             fake_lead_for_race("race-b", "lead-b", "session-b-orig"),
         ];
-        save_leads_to(&path, &initial);
+        save_leads_to(&path, &initial).unwrap();
 
         let path_a = path.clone();
         let task_a = tokio::spawn(async move {
@@ -715,7 +799,7 @@ mod tests {
                     l.session_id = "session-a-resumed".to_string();
                 }
             }
-            save_leads_to(&path_a, &leads);
+            save_leads_to(&path_a, &leads).unwrap();
         });
         let path_b = path.clone();
         let task_b = tokio::spawn(async move {
@@ -726,7 +810,7 @@ mod tests {
                     l.session_id = "session-b-resumed".to_string();
                 }
             }
-            save_leads_to(&path_b, &leads);
+            save_leads_to(&path_b, &leads).unwrap();
         });
         let _ = tokio::join!(task_a, task_b);
 
@@ -759,7 +843,7 @@ mod tests {
                 fake_lead_for_race("race-a", "lead-a", "session-a-orig"),
                 fake_lead_for_race("race-b", "lead-b", "session-b-orig"),
             ];
-            save_leads_to(&path, &initial);
+            save_leads_to(&path, &initial).unwrap();
 
             let task_a = async {
                 tokio::time::sleep(std::time::Duration::from_millis(slow_a_ms)).await;
@@ -771,7 +855,8 @@ mod tests {
                     }
                     (true, ())
                 })
-                .await;
+                .await
+                .unwrap();
             };
             let task_b = async {
                 tokio::time::sleep(std::time::Duration::from_millis(slow_b_ms)).await;
@@ -783,7 +868,8 @@ mod tests {
                     }
                     (true, ())
                 })
-                .await;
+                .await
+                .unwrap();
             };
             tokio::join!(task_a, task_b);
 
@@ -869,5 +955,57 @@ mod tests {
         migrate_legacy_leads_path_at(&new_path, &legacy);
 
         assert!(!new_path.exists());
+    }
+
+    fn lead(internal: &str, approved: &[&str]) -> LeadRecord {
+        serde_json::from_value(serde_json::json!({ "id": internal, "internalId": internal, "approvedMembers": approved })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_leads_save_is_returned_to_the_caller() {
+        let dir = std::env::temp_dir().join(format!("ctm_test_leads_save_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("leads.json").join("x")).unwrap(); // 파일 자리에 디렉토리를 둬서 저장이 실패하게 만든다
+        let path = dir.join("leads.json");
+        assert!(save_leads_to(&path, &[lead("a", &[])]).is_err());
+        let lock = tokio::sync::Mutex::new(());
+        let out = with_leads_lock_at(&path, &lock, |leads| {
+            leads.push(lead("a", &[]));
+            (true, ())
+        })
+        .await;
+        assert!(out.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_approval_that_cannot_be_shadowed_is_a_failed_save_and_leaves_leads_untouched() {
+        let dir = std::env::temp_dir().join(format!("ctm_test_leads_shadow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("leads.json");
+        save_leads_to(&path, &[lead("a", &[])]).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let shadow = approvals_shadow_path_for(&path);
+        std::fs::remove_file(&shadow).unwrap();
+        std::fs::create_dir_all(shadow.join("x")).unwrap();
+        assert!(save_leads_to(&path, &[lead("a", &["C:/ok"])]).is_err(), "사본에 못 넣은 승인은 다음에 읽을 때 사라지므로 성공이 아니다");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_required_update_retries_until_the_record_is_there() {
+        let dir = std::env::temp_dir().join(format!("ctm_test_leads_retry_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("leads.json");
+        save_leads_to(&path, &[lead("a", &[])]).unwrap();
+        let mut calls = 0;
+        let ok = update_leads_required_at(&path, |_| {
+            calls += 1;
+            (calls >= 3).then_some("done")
+        })
+        .await;
+        assert_eq!(ok, Ok("done"));
+        assert_eq!(update_leads_required_at(&path, |_| None::<()>).await, Err(LeadsUpdateError::NotFound));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

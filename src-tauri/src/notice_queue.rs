@@ -22,13 +22,13 @@ use crate::json_file::write_json_file_atomic;
 use crate::live_rows::SessionRow;
 use crate::logging::log_critical;
 use crate::long_prompt_guard::resolve_long_prompt;
-use crate::member_requests::write_request_decision;
+use crate::member_requests::{read_request_in, write_request_decision_in, MemberRequest};
 use crate::paths::pending_notices_path;
 use crate::resume::{resume_lead, stop_session};
-use crate::session_registry::{load_leads, with_leads_lock, LeadRecord};
+use crate::session_registry::{load_leads, load_leads_from, update_leads_required_at, LeadRecord};
 use crate::timing::{now_ms, MAX_NOTICE_DELIVERY_ATTEMPTS};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -749,15 +749,9 @@ pub struct RequestDecisionOutcome {
     /// 승인한 폴더가 Claude 작업폴더 신뢰 확인(최초 1회)을 아직 못 거쳤다 — 앱 승인과는 별개라, 이 상태로는 팀원 시작이 실패한다.
     #[serde(rename = "needsTrust")]
     pub needs_trust: bool,
-}
-
-/// findLeadByShortIdWithReconcile(main.ts:2571-2580)의 축소판 — reconcile 폴백(B-3,
-/// reconcileLeadIds)은 이번 청크 범위 밖이다(설계 문서 §2가 δ 대상으로 명시하지 않았고, live_rows.rs
-/// 자신도 아직 이 함수를 안 쓴다). 짧은 id가 이 앱 밖 재시작으로 드리프트된 드문 순간에 승인/거부가
-/// 팀장을 못 찾을 수 있다는 알려진 제약을 그대로 남긴다 — reconcileLeadIds가 포팅되면 이 함수
-/// 안에 그대로 이어붙이면 된다.
-async fn find_lead_by_short_id(short_id: &str) -> Option<LeadRecord> {
-    load_leads().into_iter().find(|l| l.id == short_id)
+    /// decided=false일 때의 이유 — 화면이 "승인 자체가 안 됨"과 "승인됐지만 전달만 실패"를 구분해 보여 준다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// 팀장에게 보내는 승인 안내 문구. 폴더가 Claude 신뢰 확인 전이면 그 사실과 "기다리라"는 지시를 덧붙인다.
@@ -772,64 +766,140 @@ pub(crate) fn approval_message(dir: &str, needs_trust: bool) -> String {
     }
 }
 
+/// 지금 처리 중인 요청 — 승인/거부를 연달아 누르거나 두 창에서 동시에 눌러도 한 번만 처리되게 한다(결정이 파일에 기록된 뒤에는 상태 검사가 막는다).
+static DECIDING_REQUESTS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+struct DecisionClaim(String);
+
+impl DecisionClaim {
+    fn take(request_id: &str) -> Option<Self> {
+        let inserted = DECIDING_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.to_string());
+        inserted.then(|| Self(request_id.to_string()))
+    }
+}
+
+impl Drop for DecisionClaim {
+    fn drop(&mut self) {
+        DECIDING_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// 승인/거부가 바깥에 하는 일 — 시험에서 실제 claude와 실제 파일 없이 순서와 실패를 확인할 수 있게 떼어 냈다.
+struct DecisionPorts {
+    requests_dir: std::path::PathBuf,
+    leads_path: std::path::PathBuf,
+    /// 팀원 세션을 멈춘다. 이미 떠 있지 않으면 true.
+    stop_member: Box<dyn Fn(String) -> BoxFuture<bool> + Send + Sync>,
+    needs_trust: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// 팀장에게 결정을 전달한다(internalId, 메시지). 전달됐으면 true.
+    deliver: Box<dyn Fn(String, String) -> BoxFuture<bool> + Send + Sync>,
+}
+
+fn real_decision_ports() -> DecisionPorts {
+    DecisionPorts {
+        requests_dir: crate::paths::requests_dir(),
+        leads_path: crate::paths::leads_path(),
+        stop_member: Box::new(|id| Box::pin(async move { stop_session(id.clone()).await || crate::resume::has_no_live_process(&id).await })),
+        needs_trust: Box::new(|dir| !crate::claude_readiness::check_directory_claude_ready(dir).ready),
+        deliver: Box::new(|internal_id, message| Box::pin(async move { resume_via_queue(internal_id, message).await.is_some() })),
+    }
+}
+
+/// 결정하지 못했다 — 요청은 그대로 pending이라 다시 누를 수 있다.
+fn not_decided(error: impl Into<String>) -> RequestDecisionOutcome {
+    RequestDecisionOutcome { decided: false, delivered: false, needs_trust: false, error: Some(error.into()) }
+}
+
+fn read_pending_request(dir: &std::path::Path, request_id: &str) -> Result<MemberRequest, RequestDecisionOutcome> {
+    match read_request_in(dir, request_id) {
+        None => Err(not_decided("요청 파일을 찾지 못했거나 읽지 못했습니다.")),
+        Some(req) if req.status != "pending" => Err(not_decided("이미 처리된 요청입니다.")),
+        Some(req) => Ok(req),
+    }
+}
+
+fn find_internal_id(leads_path: &std::path::Path, short_id: &str) -> Option<String> {
+    load_leads_from(leads_path).into_iter().find(|l| l.id == short_id).and_then(|l| l.internal_id)
+}
+
 #[tauri::command]
 pub async fn approve_request_command(request_id: String) -> RequestDecisionOutcome {
-    let Some(req) = write_request_decision(&request_id, "approved") else {
-        return RequestDecisionOutcome { decided: false, delivered: false, needs_trust: false };
+    approve_request_with(&real_decision_ports(), &request_id).await
+}
+
+/// 순서가 중요하다: 팀장을 찾고 → 승인을 실제로 반영하고(폴더 저장 또는 팀원 종료) → 그 다음에 "승인됨"을 기록한다.
+/// 예전에는 기록부터 해서, 팀장을 못 찾으면 폴더는 추가되지 않았는데 요청만 사라져 다시 승인할 수도 없었다.
+async fn approve_request_with(ports: &DecisionPorts, request_id: &str) -> RequestDecisionOutcome {
+    let Some(claim) = DecisionClaim::take(request_id) else {
+        return not_decided("이 요청은 지금 처리하는 중입니다.");
     };
-    let Some(lead) = find_lead_by_short_id(&req.team_lead_id).await else {
-        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
+    let req = match read_pending_request(&ports.requests_dir, request_id) {
+        Ok(r) => r,
+        Err(outcome) => return outcome,
     };
-    let Some(internal_id) = lead.internal_id.clone() else {
-        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
+    let Some(internal_id) = find_internal_id(&ports.leads_path, &req.team_lead_id) else {
+        return not_decided(format!("요청한 팀장({})을 목록에서 찾지 못해 승인하지 않았습니다. 잠시 후 다시 누르거나, 필요 없는 요청이면 거부하세요.", req.team_lead_id));
     };
 
-    if req.is_stop_member() {
-        if let Some(member_id) = req.member_id.clone() {
-            stop_session(member_id).await;
+    let mut needs_trust = false;
+    let message = if req.is_stop_member() {
+        let member_id = req.member_id.clone().unwrap_or_default();
+        if !member_id.is_empty() && !(ports.stop_member)(member_id.clone()).await {
+            return not_decided("팀원 세션을 종료하지 못해 승인하지 않았습니다. 잠시 후 다시 누르세요.");
         }
-        let message = format!(
-            "팀원 종료 요청이 승인됐습니다 — \"{}\" 세션을 종료했습니다. 계속 진행하세요.",
-            req.member_id.clone().unwrap_or_default()
-        );
-        let delivered = resume_via_queue(internal_id, message).await.is_some();
-        return RequestDecisionOutcome { decided: true, delivered, needs_trust: false };
-    }
-
-    // E-1 패턴 — approvedMembers를 추가하는 leads.json 쓰기는 "쓰기 직전 재조회"를 보장하는
-    // with_leads_lock(β)을 반드시 거친다(load_leads()+직접 push+save_leads를 락 없이 짝짓지 않는다).
-    if let Some(dir) = req.requested_dir.clone() {
-        let internal_id_for_lock = internal_id.clone();
-        with_leads_lock(move |leads| {
-            let Some(rec) = leads.iter_mut().find(|l| l.internal_id.as_deref() == Some(internal_id_for_lock.as_str())) else {
-                return (false, ());
-            };
-            if !rec.approved_members.contains(&dir) {
-                rec.approved_members.push(dir);
-                return (true, ());
+        format!("팀원 종료 요청이 승인됐습니다 — \"{member_id}\" 세션을 종료했습니다. 계속 진행하세요.")
+    } else {
+        let dir = req.requested_dir.clone().unwrap_or_default();
+        if !dir.is_empty() {
+            // E-1 패턴 — leads.json 쓰기는 "쓰기 직전 재조회"를 보장하는 잠금 안에서만 한다.
+            let saved = update_leads_required_at(&ports.leads_path, |leads| {
+                let rec = leads.iter_mut().find(|l| l.internal_id.as_deref() == Some(internal_id.as_str()))?;
+                if !rec.approved_members.contains(&dir) {
+                    rec.approved_members.push(dir.clone());
+                }
+                Some(())
+            })
+            .await;
+            if let Err(e) = saved {
+                log_critical(&format!("[approve_request] 요청 {request_id}의 승인을 저장하지 못했습니다: {e}"));
+                return not_decided(format!("승인을 저장하지 못했습니다 — {e} 잠시 후 다시 누르세요."));
             }
-            (false, ())
-        })
-        .await;
+        }
+        // 앱 승인과 Claude의 작업폴더 신뢰 확인은 별개 — 신뢰가 안 된 폴더면 팀장에게 미리 알려 같은 요청을 되풀이하지 않게 한다.
+        needs_trust = !dir.is_empty() && (ports.needs_trust)(&dir);
+        approval_message(&dir, needs_trust)
+    };
+
+    if write_request_decision_in(&ports.requests_dir, request_id, "approved").is_none() {
+        // 반영은 됐지만 요청이 pending으로 남는다 — 다시 눌러도 같은 폴더를 두 번 넣지 않으므로 안전하다.
+        return not_decided("승인 내용은 반영했지만 요청 상태를 기록하지 못했습니다. 다시 누르면 마무리됩니다.");
     }
-    let dir_text = req.requested_dir.clone().unwrap_or_default();
-    // 앱 승인과 Claude의 작업폴더 신뢰 확인은 별개 — 신뢰가 안 된 폴더면 팀장에게 미리 알려 같은 요청을 되풀이하지 않게 한다.
-    let needs_trust = !dir_text.is_empty() && !crate::claude_readiness::check_directory_claude_ready(&dir_text).ready;
-    let message = approval_message(&dir_text, needs_trust);
-    let delivered = resume_via_queue(internal_id, message).await.is_some();
-    RequestDecisionOutcome { decided: true, delivered, needs_trust }
+    drop(claim); // 전달은 오래 걸릴 수 있다. 여기부터는 파일에 기록된 상태가 중복을 막는다.
+    let delivered = (ports.deliver)(internal_id, message).await;
+    RequestDecisionOutcome { decided: true, delivered, needs_trust, error: None }
 }
 
 #[tauri::command]
 pub async fn deny_request_command(request_id: String) -> RequestDecisionOutcome {
-    let Some(req) = write_request_decision(&request_id, "denied") else {
-        return RequestDecisionOutcome { decided: false, delivered: false, needs_trust: false };
+    deny_request_with(&real_decision_ports(), &request_id).await
+}
+
+/// 거부는 반영할 것이 없어서 팀장을 못 찾아도 기록한다 — 안 그러면 팀장이 사라진 요청 카드를 치울 방법이 없다. 이때는 전달되지 않았다고 알린다.
+async fn deny_request_with(ports: &DecisionPorts, request_id: &str) -> RequestDecisionOutcome {
+    let Some(claim) = DecisionClaim::take(request_id) else {
+        return not_decided("이 요청은 지금 처리하는 중입니다.");
     };
-    let Some(lead) = find_lead_by_short_id(&req.team_lead_id).await else {
-        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
+    let req = match read_pending_request(&ports.requests_dir, request_id) {
+        Ok(r) => r,
+        Err(outcome) => return outcome,
     };
-    let Some(internal_id) = lead.internal_id.clone() else {
-        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false };
+    let internal_id = find_internal_id(&ports.leads_path, &req.team_lead_id);
+    if write_request_decision_in(&ports.requests_dir, request_id, "denied").is_none() {
+        return not_decided("거부를 기록하지 못했습니다. 잠시 후 다시 누르세요.");
+    }
+    drop(claim);
+    let Some(internal_id) = internal_id else {
+        return RequestDecisionOutcome { decided: true, delivered: false, needs_trust: false, error: None };
     };
     let message = if req.is_stop_member() {
         format!(
@@ -842,8 +912,8 @@ pub async fn deny_request_command(request_id: String) -> RequestDecisionOutcome 
             req.requested_dir.clone().unwrap_or_default()
         )
     };
-    let delivered = resume_via_queue(internal_id, message).await.is_some();
-    RequestDecisionOutcome { decided: true, delivered, needs_trust: false }
+    let delivered = (ports.deliver)(internal_id, message).await;
+    RequestDecisionOutcome { decided: true, delivered, needs_trust: false, error: None }
 }
 
 #[cfg(test)]
@@ -1153,6 +1223,7 @@ mod tests {
             background_only: None,
             background_tasks: None,
             model: None,
+            previous_session_count: 0,
         }
     }
 
@@ -1393,5 +1464,152 @@ mod tests {
         assert_eq!(to_deliver.len(), 1, "같은 팀장·같은 origin이면 하나의 배달 작업으로 합쳐져야 한다");
         assert!(to_deliver[0].1.contains("2건을 순서대로 전달합니다"));
         assert_eq!(to_deliver[0].2.len(), 2);
+    }
+
+    // ------------------------------------------------------------------------------------
+    // 승인/거부 — 팀장을 찾고 승인을 저장한 뒤에만 결정을 기록한다(예전에는 기록부터 해서 승인이 사라졌다).
+    // ------------------------------------------------------------------------------------
+
+    struct DecisionFixture {
+        root: std::path::PathBuf,
+        ports: DecisionPorts,
+        delivered: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    fn decision_fixture(tag: &str, stop_ok: bool, deliver_ok: bool) -> DecisionFixture {
+        let root = std::env::temp_dir().join(format!("ctm_test_decision_{tag}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("requests")).unwrap();
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = delivered.clone();
+        let ports = DecisionPorts {
+            requests_dir: root.join("requests"),
+            leads_path: root.join("leads.json"),
+            stop_member: Box::new(move |_| Box::pin(async move { stop_ok })),
+            needs_trust: Box::new(|_| false),
+            deliver: Box::new(move |internal_id, _| {
+                log.lock().unwrap().push(internal_id);
+                Box::pin(async move { deliver_ok })
+            }),
+        };
+        DecisionFixture { root, ports, delivered }
+    }
+
+    impl DecisionFixture {
+        fn save_lead(&self, short_id: &str) {
+            crate::session_registry::save_leads_to(&self.ports.leads_path, &[fake_lead("internal-a", short_id)]).unwrap();
+        }
+        fn write_request(&self, id: &str, lead: &str, kind: &str) {
+            let v = serde_json::json!({ "id": id, "teamLeadId": lead, "type": kind, "requestedDir": "C:/team/api", "memberId": "mem1", "reason": "r", "status": "pending", "createdAt": 1 });
+            std::fs::write(self.ports.requests_dir.join(format!("{id}.json")), v.to_string()).unwrap();
+        }
+        fn status(&self, id: &str) -> String {
+            read_request_in(&self.ports.requests_dir, id).unwrap().status
+        }
+        fn approved(&self) -> Vec<String> {
+            load_leads_from(&self.ports.leads_path)[0].approved_members.clone()
+        }
+    }
+
+    impl Drop for DecisionFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn approving_when_the_lead_is_missing_leaves_the_request_pending_and_can_be_retried() {
+        let f = decision_fixture("missing", true, true);
+        f.save_lead("new-id");
+        f.write_request("miss-1", "old-id", "dir-approval");
+        let first = approve_request_with(&f.ports, "miss-1").await;
+        assert!(!first.decided && first.error.is_some());
+        assert_eq!(f.status("miss-1"), "pending", "승인이 반영되지 않았으면 기록하지 않는다");
+        // 재시작이 pending 요청을 새 id로 옮기고 나면 같은 버튼으로 승인된다
+        crate::member_requests::migrate_pending_requests_lead_id_in(&f.ports.requests_dir, "old-id", "new-id");
+        let second = approve_request_with(&f.ports, "miss-1").await;
+        assert!(second.decided && second.delivered && second.error.is_none());
+        assert_eq!(f.approved(), vec!["C:/team/api".to_string()]);
+        assert_eq!(f.status("miss-1"), "approved");
+    }
+
+    #[tokio::test]
+    async fn a_failed_approval_save_does_not_record_the_decision() {
+        let f = decision_fixture("savefail", true, true);
+        f.save_lead("lead-1");
+        f.write_request("save-1", "lead-1", "dir-approval");
+        // 승인 사본 자리에 디렉토리를 둬서 저장이 실패하게 만든다
+        let shadow = crate::session_registry::approvals_shadow_path_for(&f.ports.leads_path);
+        std::fs::remove_file(&shadow).unwrap();
+        std::fs::create_dir_all(shadow.join("x")).unwrap();
+        let out = approve_request_with(&f.ports, "save-1").await;
+        assert!(!out.decided && out.error.is_some());
+        assert_eq!(f.status("save-1"), "pending");
+        assert!(f.delivered.lock().unwrap().is_empty(), "저장 안 된 승인을 팀장에게 알리면 안 된다");
+    }
+
+    #[tokio::test]
+    async fn a_delivery_failure_is_reported_separately_from_a_failed_approval() {
+        let f = decision_fixture("deliver", true, false);
+        f.save_lead("lead-1");
+        f.write_request("del-1", "lead-1", "dir-approval");
+        let out = approve_request_with(&f.ports, "del-1").await;
+        assert!(out.decided && !out.delivered && out.error.is_none());
+        assert_eq!(f.approved(), vec!["C:/team/api".to_string()]);
+        assert_eq!(f.status("del-1"), "approved");
+    }
+
+    #[tokio::test]
+    async fn pressing_twice_decides_and_delivers_only_once() {
+        let f = decision_fixture("twice", true, true);
+        f.save_lead("lead-1");
+        f.write_request("twice-1", "lead-1", "dir-approval");
+        let (a, b) = tokio::join!(approve_request_with(&f.ports, "twice-1"), approve_request_with(&f.ports, "twice-1"));
+        assert_eq!([&a, &b].iter().filter(|o| o.decided).count(), 1);
+        assert_eq!(f.delivered.lock().unwrap().len(), 1);
+        assert!(!deny_request_with(&f.ports, "twice-1").await.decided, "이미 승인된 요청은 거부로 바꿀 수 없다");
+        // 처리 중 표시가 남아 있지 않아야 한다
+        assert!(DecisionClaim::take("twice-1").is_some());
+    }
+
+    /// 팀원 종료처럼 오래 걸리는 처리 도중에 또 눌러도 한 번만 처리된다.
+    #[tokio::test]
+    async fn pressing_again_while_the_first_press_is_still_working_does_nothing() {
+        let mut f = decision_fixture("overlap", true, true);
+        let stops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = stops.clone();
+        f.ports.stop_member = Box::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                true
+            })
+        });
+        f.save_lead("lead-1");
+        f.write_request("overlap-1", "lead-1", "stop-member");
+        let (a, b) = tokio::join!(approve_request_with(&f.ports, "overlap-1"), deny_request_with(&f.ports, "overlap-1"));
+        assert!(a.decided && !b.decided, "처리 중에 거부를 눌러도 결정이 뒤집히지 않는다");
+        assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(f.status("overlap-1"), "approved");
+        assert_eq!(f.delivered.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_request_is_not_approved_when_the_member_could_not_be_stopped() {
+        let f = decision_fixture("stop", false, true);
+        f.save_lead("lead-1");
+        f.write_request("stop-1", "lead-1", "stop-member");
+        let out = approve_request_with(&f.ports, "stop-1").await;
+        assert!(!out.decided && out.error.is_some());
+        assert_eq!(f.status("stop-1"), "pending");
+    }
+
+    #[tokio::test]
+    async fn denying_an_orphaned_request_clears_it_but_reports_it_was_not_delivered() {
+        let f = decision_fixture("deny", true, true);
+        f.save_lead("lead-1");
+        f.write_request("deny-1", "gone", "dir-approval");
+        let out = deny_request_with(&f.ports, "deny-1").await;
+        assert!(out.decided && !out.delivered);
+        assert_eq!(f.status("deny-1"), "denied");
     }
 }

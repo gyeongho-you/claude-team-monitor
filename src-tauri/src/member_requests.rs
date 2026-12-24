@@ -8,6 +8,10 @@
 use crate::paths::{is_safe_id, requests_dir};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Mutex;
+
+/// 요청 파일을 고치는 두 경로(승인/거부 기록, 팀장 id 옮기기)가 서로의 결과를 덮어쓰지 않게 한다 — 겹치면 방금 내린 결정이 pending으로 되돌아갈 수 있다.
+static REQUEST_FILES_LOCK: Mutex<()> = Mutex::new(());
 
 /// main.ts의 MemberRequest와 동일. `type`은 러스트 예약어라 `request_type`으로 옮기고
 /// `#[serde(rename = "type")]`로 JSON 필드명을 맞춘다. 구버전 요청(type 필드 자체가 없음)은
@@ -46,15 +50,49 @@ fn apply_decision(mut req: MemberRequest, status: &str) -> Option<MemberRequest>
     Some(req)
 }
 
-/// writeRequestDecision(main.ts)과 동일 — requestId가 안전한 형식이 아니거나, 파일이 없거나
-/// 파싱에 실패하거나, 이미 pending이 아니면(모순된 메시지가 두 번 전달되는 걸 막는 CAS) None.
-pub fn write_request_decision(request_id: &str, status: &str) -> Option<MemberRequest> {
+/// 결정하기 전에 요청을 읽는다(아무것도 바꾸지 않는다). 파일이 없거나 해석하지 못하면 None.
+pub(crate) fn read_request_in(dir: &Path, request_id: &str) -> Option<MemberRequest> {
     if !is_safe_id(request_id) {
         return None;
     }
-    let file = requests_dir().join(format!("{request_id}.json"));
-    let raw = std::fs::read_to_string(&file).ok()?;
-    let req: MemberRequest = serde_json::from_str(&raw).ok()?;
+    let raw = std::fs::read_to_string(dir.join(format!("{request_id}.json"))).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 팀장의 짧은 id가 바뀌면(재시작·재개·앱 밖 재시작) 아직 결정하지 않은 요청도 새 id를 가리키게 옮긴다 — 안 하면 승인할 때 팀장을 못 찾는다.
+/// 요청 파일은 팀장이 직접 쓰므로 이 앱이 모르는 필드도 그대로 보존한다. 옮긴 개수를 돌려준다.
+pub(crate) fn migrate_pending_requests_lead_id_in(dir: &Path, old_id: &str, new_id: &str) -> usize {
+    if old_id == new_id || old_id.is_empty() || new_id.is_empty() {
+        return 0;
+    }
+    let _guard = REQUEST_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut moved = 0;
+    for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json")) {
+        let Some(mut req) = std::fs::read_to_string(&path).ok().and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()) else { continue };
+        let field = |name: &str| req.get(name).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if field("teamLeadId") != old_id || field("status") != "pending" {
+            continue;
+        }
+        req["teamLeadId"] = serde_json::Value::String(new_id.to_string());
+        match crate::json_file::write_json_file_atomic(&path, &req) {
+            Ok(()) => moved += 1,
+            Err(e) => crate::logging::log_critical(&format!("[member_requests] 승인 대기 요청 {}을 새 팀장 id({new_id})로 옮기지 못했습니다: {e}", path.display())),
+        }
+    }
+    moved
+}
+
+pub fn migrate_pending_requests_lead_id(old_id: &str, new_id: &str) -> usize {
+    migrate_pending_requests_lead_id_in(&requests_dir(), old_id, new_id)
+}
+
+/// writeRequestDecision(main.ts)과 동일 — requestId가 안전한 형식이 아니거나, 파일이 없거나
+/// 파싱에 실패하거나, 이미 pending이 아니면(모순된 메시지가 두 번 전달되는 걸 막는 CAS) None.
+pub(crate) fn write_request_decision_in(dir: &Path, request_id: &str, status: &str) -> Option<MemberRequest> {
+    let _guard = REQUEST_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let req = read_request_in(dir, request_id)?;
+    let file = dir.join(format!("{request_id}.json"));
     let decided = apply_decision(req, status)?;
     if let Err(e) = crate::json_file::write_json_file_atomic(&file, &decided) {
         eprintln!("[write_request_decision] 요청 상태 저장 실패: {e}");
@@ -134,32 +172,54 @@ mod tests {
         assert!(!pending_request("r", None).is_stop_member(), "구버전(타입 없음) 요청은 dir-approval로 취급한다");
     }
 
-    // write_request_decision 실제 파일 왕복 — 임시 requests 디렉토리 대신 프로덕션
-    // requests_dir()에 직접 쓰는 건 이 저장소를 작업 중인 실제 팀장의 요청 파일을 건드릴 위험이
-    // 있어서(session_registry.rs의 members_dir 테스트와 같은 우려), is_safe_id를 만족하는 고유
-    // 테스트 전용 requestId를 실제 requests_dir()에 만들고 테스트 끝에 반드시 지운다.
+    // write_request_decision 실제 파일 왕복 — 실제 팀장의 요청 파일을 건드리지 않게 임시 디렉토리에서 한다.
     #[test]
-    fn write_request_decision_round_trips_through_real_requests_file() {
+    fn write_request_decision_round_trips_through_a_requests_file() {
+        let dir = temp_requests_dir("decision");
+        std::fs::create_dir_all(&dir).unwrap();
         let id = format!("test-notice-queue-delta-{}", uuid::Uuid::new_v4().simple());
-        let file = requests_dir().join(format!("{id}.json"));
+        let file = dir.join(format!("{id}.json"));
         let req = pending_request(&id, Some("dir-approval"));
         crate::json_file::write_json_file_atomic(&file, &req).expect("테스트 요청 파일 생성 실패");
 
-        let decided = write_request_decision(&id, "approved").expect("pending 요청은 승인돼야 한다");
+        let decided = write_request_decision_in(&dir, &id, "approved").expect("pending 요청은 승인돼야 한다");
         assert_eq!(decided.status, "approved");
 
         let reloaded: MemberRequest = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(reloaded.status, "approved", "디스크에도 결정이 반영돼야 한다");
 
         // 이미 approved인 요청을 다시 거부하려 하면 CAS에 걸려 None이어야 한다.
-        assert!(write_request_decision(&id, "denied").is_none());
+        assert!(write_request_decision_in(&dir, &id, "denied").is_none());
 
-        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrating_the_lead_id_moves_only_pending_requests_and_keeps_unknown_fields() {
+        let dir = temp_requests_dir("migrate");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |id: &str, lead: &str, status: &str| {
+            let v = serde_json::json!({ "id": id, "teamLeadId": lead, "requestedDir": "C:/x", "reason": "r", "status": status, "createdAt": 1, "extra": { "keep": true } });
+            std::fs::write(dir.join(format!("{id}.json")), v.to_string()).unwrap();
+        };
+        write("mine", "old", "pending");
+        write("decided", "old", "approved");
+        write("other", "someone", "pending");
+        std::fs::write(dir.join("broken.json"), "{ not json").unwrap();
+
+        assert_eq!(migrate_pending_requests_lead_id_in(&dir, "old", "new"), 1);
+        let read = |id: &str| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(dir.join(format!("{id}.json"))).unwrap()).unwrap();
+        assert_eq!(read("mine")["teamLeadId"], "new");
+        assert_eq!(read("mine")["extra"]["keep"], true, "앱이 모르는 필드도 보존한다");
+        assert_eq!(read("decided")["teamLeadId"], "old");
+        assert_eq!(read("other")["teamLeadId"], "someone");
+        assert_eq!(migrate_pending_requests_lead_id_in(&dir, "new", "new"), 0, "id가 그대로면 아무것도 안 한다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn write_request_decision_rejects_unsafe_request_id() {
-        assert!(write_request_decision("../escape", "approved").is_none());
+        assert!(write_request_decision_in(&temp_requests_dir("unsafe"), "../escape", "approved").is_none());
     }
 
     fn temp_requests_dir(tag: &str) -> std::path::PathBuf {
